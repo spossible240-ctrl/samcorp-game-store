@@ -1,0 +1,27 @@
+name = "samcorp-game-store"
+main = "workers/api.ts"
+compatibility_date = "2026-01-15"
+
+# Cloudflare Pages static output directory for the React frontend
+pages_build_output_dir = "dist"
+
+# Bind a Cloudflare D1 database for production catalog, orders, and entitlements
+# Run: npx wrangler d1 create samcorp-game-store-db
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "samcorp-game-store-db"
+# database_id = "YOUR_D1_DATABASE_ID"
+
+# Bind a private Cloudflare R2 bucket for storing Windows & Android game builds
+# Run: npx wrangler r2 bucket create samcorp-builds-private
+# [[r2_buckets]]
+# binding = "BUILDS_BUCKET"
+# bucket_name = "samcorp-builds-private"
+
+[vars]
+APP_NAME = "SAMCORP GAME STORE"
+
+# Configure secrets via Wrangler CLI (never commit secrets in wrangler.toml):
+# npx wrangler secret put PAYSTACK_SECRET_KEY
+# npx wrangler secret put SESSION_SECRET
+# npx wrangler secret put ADMIN_PASSCODE

@@ -1,0 +1,613 @@
+import type {
+  AdminCustomerSummary,
+  Announcement,
+  CustomerUser,
+  DownloadLog,
+  EditionKey,
+  GameProduct,
+  LibraryItem,
+  OrderRecord,
+  SupportTicket,
+  WishlistItem,
+} from '../types';
+
+export interface PortalData {
+  library: LibraryItem[];
+  wishlist: WishlistItem[];
+  orders: OrderRecord[];
+  downloads: DownloadLog[];
+  supportTickets: SupportTicket[];
+}
+
+export interface AdminStatus {
+  envPasscodeConfigured: boolean;
+  claimed: boolean;
+  authenticated: boolean;
+}
+
+export interface R2ConfigStatus {
+  provider: 'cloudflare-r2';
+  connected: boolean;
+  bucketName: string | null;
+  missingVars: string[];
+}
+
+export interface AdminOverview {
+  games: GameProduct[];
+  announcements: Announcement[];
+  orders: OrderRecord[];
+  customers: AdminCustomerSummary[];
+  downloads: DownloadLog[];
+  supportTickets: SupportTicket[];
+  storageStatus: R2ConfigStatus;
+}
+
+export interface HealthStatus {
+  ok: boolean;
+  store: string;
+  paystackConfigured: boolean;
+  r2Configured?: boolean;
+  mode: string;
+}
+
+export interface R2VerifyResult {
+  connected: boolean;
+  reachable: boolean;
+  bucketName: string | null;
+  error?: string;
+}
+
+export interface R2CredentialDiagnostics {
+  accountIdLength: number;
+  accountIdValidHex32: boolean;
+  accountIdHasUrlOrDomain: boolean;
+  accessKeyIdLength: number;
+  accessKeyIdValidHex32: boolean;
+  accessKeyIdMatchesAccountId?: boolean;
+  secretAccessKeyLength: number;
+  secretAccessKeyValidHex64: boolean;
+  secretMatchesAccessKeyId?: boolean;
+  secretMatchesAccountId?: boolean;
+  bucketNameValid?: boolean;
+  endpointHostPattern?: string;
+  hasSurroundingQuotesOrSpaces: boolean;
+}
+
+export interface R2RoundTripReport {
+  timestamp: string;
+  bucketName: string | null;
+  allPassed: boolean;
+  diagnostics?: R2CredentialDiagnostics;
+  steps: {
+    connect: { ok: boolean; error?: string };
+    upload: { ok: boolean; objectKey?: string; etag?: string | null; error?: string };
+    retrieve: { ok: boolean; status?: number; contentMatched?: boolean; error?: string };
+    delete: { ok: boolean; verifiedRemoved?: boolean; error?: string };
+  };
+}
+
+async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {},
+  token?: string | null
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (!headers.has('Content-Type') && options.body) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const res = await fetch(path, {
+    ...options,
+    headers,
+  });
+
+  const rawText = await res.text();
+  let data: Record<string, unknown> = {};
+  if (rawText.trim().length > 0) {
+    try {
+      data = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      if (res.ok) {
+        throw new Error('Server returned an unexpected non-JSON response.');
+      }
+      data = {};
+    }
+  }
+
+  if (!res.ok) {
+    const errMsg =
+      typeof data?.error === 'string' ? data.error : `Request failed (${res.status})`;
+    const err = new Error(errMsg) as Error & { status?: number; payload?: unknown };
+    err.status = res.status;
+    err.payload = data;
+    throw err;
+  }
+  return data as T;
+}
+
+export const api = {
+  getHealth: () => apiRequest<HealthStatus>('/api/health'),
+
+  getCatalog: () => apiRequest<{ games: GameProduct[] }>('/api/catalog'),
+
+  getAnnouncements: () => apiRequest<{ announcements: Announcement[] }>('/api/announcements'),
+
+  register: (payload: {
+    fullName: string;
+    email: string;
+    password: string;
+    phoneNumber?: string;
+  }) =>
+    apiRequest<{ token: string; user: CustomerUser }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  login: (payload: { email: string; password: string }) =>
+    apiRequest<{ token: string; user: CustomerUser }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getPortal: (token: string) => apiRequest<PortalData>('/api/customer/portal', {}, token),
+
+  toggleWishlist: (token: string, gameId: string) =>
+    apiRequest<{ wishlisted: boolean; wishlist: WishlistItem[] }>(
+      '/api/customer/wishlist/toggle',
+      {
+        method: 'POST',
+        body: JSON.stringify({ gameId }),
+      },
+      token
+    ),
+
+  removeFromWishlist: (token: string, gameId: string) =>
+    apiRequest<{ wishlist: WishlistItem[] }>(
+      `/api/customer/wishlist/${encodeURIComponent(gameId)}`,
+      {
+        method: 'DELETE',
+      },
+      token
+    ),
+
+  syncLibraryVersion: (token: string, gameId: string, editionId: EditionKey) =>
+    apiRequest<{ item: LibraryItem }>(
+      '/api/customer/library/sync-version',
+      {
+        method: 'POST',
+        body: JSON.stringify({ gameId, editionId }),
+      },
+      token
+    ),
+
+  submitSupportTicket: (
+    payload: {
+      name: string;
+      email: string;
+      subject: string;
+      gameTitle: string;
+      message: string;
+    },
+    token?: string | null
+  ) =>
+    apiRequest<{ ticket: SupportTicket }>(
+      '/api/support/tickets',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      token
+    ),
+
+  initializePaystack: (
+    token: string,
+    payload: {
+      gameId: string;
+      editionId: EditionKey;
+      channel: 'mpesa' | 'card';
+      mpesaPhone?: string;
+    }
+  ) =>
+    apiRequest<{
+      configured: boolean;
+      authorizationUrl?: string;
+      reference: string;
+      order: OrderRecord;
+    }>(
+      '/api/payments/paystack/initialize',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      token
+    ),
+
+  verifyPaystack: (token: string, reference: string) =>
+    apiRequest<{ verified: boolean; order: OrderRecord }>(
+      `/api/payments/paystack/verify/${encodeURIComponent(reference)}`,
+      {},
+      token
+    ),
+
+  requestDownloadToken: (
+    payload: { gameId: string; editionId: EditionKey },
+    token?: string | null
+  ) =>
+    apiRequest<{
+      downloadUrl: string;
+      expiresInSeconds: number;
+      version: string;
+      hasUploadedBuild: boolean;
+      isDemoBuild: boolean;
+    }>(
+      '/api/downloads/request-token',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      token
+    ),
+
+  getAdminStatus: (adminToken?: string | null) =>
+    apiRequest<AdminStatus>('/api/admin/status', {}, adminToken),
+
+  claimAdmin: (passcode: string) =>
+    apiRequest<{ token: string }>('/api/admin/claim', {
+      method: 'POST',
+      body: JSON.stringify({ passcode }),
+    }),
+
+  loginAdmin: (passcode: string) =>
+    apiRequest<{ token: string }>('/api/admin/login', {
+      method: 'POST',
+      body: JSON.stringify({ passcode }),
+    }),
+
+  getAdminOverview: (adminToken: string) =>
+    apiRequest<AdminOverview>('/api/admin/overview', {}, adminToken),
+
+  createGame: (
+    adminToken: string,
+    payload: {
+      title: string;
+      subtitle: string;
+      developer: string;
+      category: string;
+      shortDescription: string;
+      fullDescription: string;
+      windowsFullPrice: number;
+      coverImage?: string;
+      videoUrl?: string;
+      features?: string[];
+    }
+  ) =>
+    apiRequest<{ game: GameProduct }>(
+      '/api/admin/games',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    ),
+
+  updateGame: (adminToken: string, gameId: string, payload: Record<string, unknown>) =>
+    apiRequest<{ game: GameProduct }>(
+      `/api/admin/games/${encodeURIComponent(gameId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    ),
+
+  deleteGame: (adminToken: string, gameId: string) =>
+    apiRequest<{ deletedId: string }>(
+      `/api/admin/games/${encodeURIComponent(gameId)}`,
+      {
+        method: 'DELETE',
+      },
+      adminToken
+    ),
+
+  verifyR2Connection: (adminToken: string) =>
+    apiRequest<R2VerifyResult>('/api/admin/r2/verify', {}, adminToken),
+
+  runR2SelfTest: (adminToken: string) =>
+    apiRequest<R2RoundTripReport>(
+      '/api/admin/r2/self-test',
+      { method: 'POST' },
+      adminToken
+    ),
+
+  uploadEditionBuild: async (
+    adminToken: string,
+    gameId: string,
+    editionId: EditionKey,
+    params: {
+      file: File;
+      version: string;
+      releaseDate: string;
+      releaseNotes: string;
+      availability: 'available' | 'coming-soon';
+      priceKsh: number;
+      signal?: AbortSignal;
+      onProgress?: (percent: number, loadedBytes: number, totalBytes: number) => void;
+    }
+  ): Promise<{ edition: unknown; storageStatus?: R2ConfigStatus }> => {
+    const basePath = `/api/admin/games/${encodeURIComponent(gameId)}/editions/${encodeURIComponent(editionId)}`;
+    const SINGLE_UPLOAD_THRESHOLD = 10 * 1024 * 1024; // 10 MB
+
+    if (params.signal?.aborted) {
+      throw new Error('Build upload cancelled.');
+    }
+
+    if (params.file.size <= SINGLE_UPLOAD_THRESHOLD) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        const totalBytes = params.file.size;
+        const onAbortSignal = () => {
+          xhr.abort();
+        };
+
+        if (params.signal) {
+          params.signal.addEventListener('abort', onAbortSignal, { once: true });
+        }
+
+        const cleanupSignal = () => {
+          if (params.signal) {
+            params.signal.removeEventListener('abort', onAbortSignal);
+          }
+        };
+
+        xhr.open('POST', `${basePath}/upload`, true);
+        xhr.setRequestHeader('Authorization', `Bearer ${adminToken}`);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.setRequestHeader('x-file-name', encodeURIComponent(params.file.name));
+        xhr.setRequestHeader('x-build-version', encodeURIComponent(params.version));
+        xhr.setRequestHeader('x-release-date', encodeURIComponent(params.releaseDate));
+        xhr.setRequestHeader('x-release-notes', encodeURIComponent(params.releaseNotes));
+        xhr.setRequestHeader('x-availability', encodeURIComponent(params.availability));
+        xhr.setRequestHeader('x-price-ksh', String(Math.max(0, Math.round(params.priceKsh))));
+
+        xhr.upload.onprogress = (event) => {
+          if (event.lengthComputable && event.total > 0 && params.onProgress) {
+            const pct = Math.min(99, Math.round((event.loaded / event.total) * 100));
+            params.onProgress(pct, Math.min(totalBytes, event.loaded), totalBytes);
+          }
+        };
+
+        xhr.onload = () => {
+          cleanupSignal();
+          let data: { error?: string; edition?: unknown; storageStatus?: R2ConfigStatus } = {};
+          try {
+            data = JSON.parse(xhr.responseText || '{}');
+          } catch {
+            data = {};
+          }
+          if (xhr.status >= 200 && xhr.status < 300) {
+            if (params.onProgress) params.onProgress(100, totalBytes, totalBytes);
+            resolve({ edition: data.edition, storageStatus: data.storageStatus });
+          } else {
+            const errMsg =
+              typeof data.error === 'string'
+                ? data.error
+                : `Build upload failed (${xhr.status})`;
+            const err = new Error(errMsg) as Error & { status?: number; payload?: unknown };
+            err.status = xhr.status;
+            err.payload = data;
+            reject(err);
+          }
+        };
+
+        xhr.onerror = () => {
+          cleanupSignal();
+          reject(new Error('Network error while uploading build file to server.'));
+        };
+        xhr.onabort = () => {
+          cleanupSignal();
+          reject(new Error('Build upload cancelled.'));
+        };
+        xhr.send(params.file);
+      });
+    }
+
+    // Multipart chunked upload (10 MB parts) for large Windows ZIP / Android APK builds
+    const init = await apiRequest<{
+      uploadId: string;
+      r2ObjectKey: string;
+      cleanFileName: string;
+      partSizeBytes: number;
+    }>(
+      `${basePath}/upload/init`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          fileName: params.file.name,
+          fileSizeBytes: params.file.size,
+        }),
+      },
+      adminToken
+    );
+
+    const partSize = init.partSizeBytes || 10 * 1024 * 1024;
+    const totalBytes = params.file.size;
+    const parts: Array<{ partNumber: number; etag: string }> = [];
+
+    try {
+      let offset = 0;
+      let partNumber = 1;
+
+      while (offset < totalBytes) {
+        if (params.signal?.aborted) {
+          throw new Error('Build upload cancelled.');
+        }
+
+        const end = Math.min(totalBytes, offset + partSize);
+        const chunk = params.file.slice(offset, end);
+        const uploadedBeforeChunk = offset;
+
+        const uploadedPart = await new Promise<{ partNumber: number; etag: string }>(
+          (resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            const onAbortSignal = () => {
+              xhr.abort();
+            };
+
+            if (params.signal) {
+              params.signal.addEventListener('abort', onAbortSignal, { once: true });
+            }
+
+            const cleanupSignal = () => {
+              if (params.signal) {
+                params.signal.removeEventListener('abort', onAbortSignal);
+              }
+            };
+
+            xhr.open('PUT', `${basePath}/upload/part`, true);
+            xhr.setRequestHeader('Authorization', `Bearer ${adminToken}`);
+            xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+            xhr.setRequestHeader('x-upload-id', encodeURIComponent(init.uploadId));
+            xhr.setRequestHeader('x-object-key', encodeURIComponent(init.r2ObjectKey));
+            xhr.setRequestHeader('x-part-number', String(partNumber));
+
+            xhr.upload.onprogress = (event) => {
+              if (event.lengthComputable && params.onProgress) {
+                const loaded = Math.min(totalBytes, uploadedBeforeChunk + event.loaded);
+                const pct = Math.min(99, Math.round((loaded / totalBytes) * 100));
+                params.onProgress(pct, loaded, totalBytes);
+              }
+            };
+
+            xhr.onload = () => {
+              cleanupSignal();
+              let data: { error?: string; partNumber?: number; etag?: string } = {};
+              try {
+                data = JSON.parse(xhr.responseText || '{}');
+              } catch {
+                data = {};
+              }
+              if (xhr.status >= 200 && xhr.status < 300 && data.etag && data.partNumber) {
+                resolve({ partNumber: data.partNumber, etag: data.etag });
+              } else {
+                reject(
+                  new Error(
+                    typeof data.error === 'string'
+                      ? data.error
+                      : `Part ${partNumber} upload failed (${xhr.status})`
+                  )
+                );
+              }
+            };
+
+            xhr.onerror = () => {
+              cleanupSignal();
+              reject(new Error(`Network error uploading part ${partNumber}.`));
+            };
+            xhr.onabort = () => {
+              cleanupSignal();
+              reject(new Error('Build upload cancelled.'));
+            };
+            xhr.send(chunk);
+          }
+        );
+
+        parts.push(uploadedPart);
+        offset = end;
+        partNumber += 1;
+      }
+
+      if (params.signal?.aborted) {
+        throw new Error('Build upload cancelled.');
+      }
+
+      const completed = await apiRequest<{ edition: unknown; storageStatus?: R2ConfigStatus }>(
+        `${basePath}/upload/complete`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            uploadId: init.uploadId,
+            r2ObjectKey: init.r2ObjectKey,
+            fileName: init.cleanFileName,
+            fileSizeBytes: totalBytes,
+            parts,
+            version: params.version,
+            releaseDate: params.releaseDate,
+            releaseNotes: params.releaseNotes,
+            availability: params.availability,
+            priceKsh: Math.max(0, Math.round(params.priceKsh)),
+          }),
+        },
+        adminToken
+      );
+
+      if (params.onProgress) params.onProgress(100, totalBytes, totalBytes);
+      return completed;
+    } catch (err) {
+      await apiRequest(
+        `${basePath}/upload/abort`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            uploadId: init.uploadId,
+            r2ObjectKey: init.r2ObjectKey,
+          }),
+        },
+        adminToken
+      ).catch(() => {});
+      throw err;
+    }
+  },
+
+  deleteEditionBuild: (adminToken: string, gameId: string, editionId: EditionKey) =>
+    apiRequest<{ edition: unknown; storageStatus?: R2ConfigStatus }>(
+      `/api/admin/games/${encodeURIComponent(gameId)}/editions/${encodeURIComponent(editionId)}/build`,
+      {
+        method: 'DELETE',
+      },
+      adminToken
+    ),
+
+  createAnnouncement: (
+    adminToken: string,
+    payload: {
+      title: string;
+      category: Announcement['category'];
+      body: string;
+      pinned: boolean;
+    }
+  ) =>
+    apiRequest<{ announcement: Announcement }>(
+      '/api/admin/announcements',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    ),
+
+  deleteAnnouncement: (adminToken: string, id: string) =>
+    apiRequest<{ deletedId: string }>(
+      `/api/admin/announcements/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      },
+      adminToken
+    ),
+
+  updateTicketStatus: (
+    adminToken: string,
+    id: string,
+    status: 'open' | 'in-review' | 'resolved'
+  ) =>
+    apiRequest<{ ticket: SupportTicket }>(
+      `/api/admin/support/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      },
+      adminToken
+    ),
+};

@@ -1,0 +1,2251 @@
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from 'react';
+import {
+  Plus,
+  Trash2,
+  Upload,
+  Lock,
+  Save,
+  Megaphone,
+  Users,
+  ShoppingBag,
+  Gamepad2,
+  LifeBuoy,
+  HardDrive,
+  ShieldAlert,
+  ShieldCheck,
+  Monitor,
+  Smartphone,
+  FileArchive,
+  RefreshCw,
+  CloudUpload,
+  CheckCircle2,
+  AlertTriangle,
+  X,
+} from 'lucide-react';
+import { api, type AdminOverview, type AdminStatus, type R2RoundTripReport } from '../lib/api';
+import type { Announcement, EditionKey, GameCategory, GameProduct } from '../types';
+
+const EDITION_BUILD_META: Record<
+  EditionKey,
+  { heading: string; tierTag: string; acceptExtensions: string; requiredExt: '.zip' | '.apk'; extLabel: string }
+> = {
+  'windows-lite': {
+    heading: '1. Windows Lite (Free Demo)',
+    tierTag: 'Free Demo · Windows',
+    acceptExtensions: '.zip',
+    requiredExt: '.zip',
+    extLabel: 'Windows ZIP (.zip)',
+  },
+  'windows-full': {
+    heading: '2. Windows Full (Paid)',
+    tierTag: 'Paid · Windows',
+    acceptExtensions: '.zip',
+    requiredExt: '.zip',
+    extLabel: 'Windows ZIP (.zip)',
+  },
+  'android-lite': {
+    heading: '3. Android Lite (Free Demo)',
+    tierTag: 'Free Demo · Android',
+    acceptExtensions: '.apk',
+    requiredExt: '.apk',
+    extLabel: 'Android APK (.apk)',
+  },
+  'android-full': {
+    heading: '4. Android Full (Paid)',
+    tierTag: 'Paid · Android',
+    acceptExtensions: '.apk',
+    requiredExt: '.apk',
+    extLabel: 'Android APK (.apk)',
+  },
+};
+
+function formatFileSizeBytes(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return '—';
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(2)} GB (${bytes.toLocaleString()} bytes)`;
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(2)} MB (${bytes.toLocaleString()} bytes)`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB (${bytes.toLocaleString()} bytes)`;
+}
+
+function formatCompactSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 KB';
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(2)} GB`;
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+type QueuedUploadStatus = 'queued' | 'uploading' | 'completed' | 'failed' | 'cancelled';
+
+interface QueuedBuildUpload {
+  queueId: string;
+  file: File;
+  editionId: EditionKey;
+  status: QueuedUploadStatus;
+  progress: number;
+  loadedBytes: number;
+  totalBytes: number;
+  error: string | null;
+}
+
+function getCompatibleEditionsForFile(fileName: string): EditionKey[] {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.zip')) return ['windows-lite', 'windows-full'];
+  if (lower.endsWith('.apk')) return ['android-lite', 'android-full'];
+  return [];
+}
+
+function assignEditionForDroppedFile(
+  fileName: string,
+  usedEditions: Set<EditionKey>
+): EditionKey | null {
+  const compatible = getCompatibleEditionsForFile(fileName);
+  if (compatible.length === 0) return null;
+
+  const lower = fileName.toLowerCase();
+  const prefersLite = /\b(lite|demo|free|trial)\b|[-_](lite|demo|free|trial)/.test(lower);
+  const prefersFull = /\b(full|paid|retail|complete|pro)\b|[-_](full|paid|retail|complete)/.test(lower);
+
+  const [liteId, fullId] = compatible;
+  const preferredOrder: EditionKey[] = prefersFull
+    ? [fullId, liteId]
+    : prefersLite
+      ? [liteId, fullId]
+      : [liteId, fullId];
+
+  const availableSlot = preferredOrder.find((edId) => !usedEditions.has(edId));
+  return availableSlot || preferredOrder[0];
+}
+
+interface AdminDashboardViewProps {
+  adminToken: string | null;
+  onAdminAuthenticated: (token: string) => void;
+  onAdminLogout: () => void;
+  onCatalogMutated: () => void;
+}
+
+type AdminTab = 'catalog' | 'orders' | 'announcements' | 'tickets';
+
+export function AdminDashboardView({
+  adminToken,
+  onAdminAuthenticated,
+  onAdminLogout,
+  onCatalogMutated,
+}: AdminDashboardViewProps) {
+  const [status, setStatus] = useState<AdminStatus | null>(null);
+  const [passcode, setPasscode] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+
+  const [overview, setOverview] = useState<AdminOverview | null>(null);
+  const [tab, setTab] = useState<AdminTab>('catalog');
+  const [selectedGameId, setSelectedGameId] = useState<string>('');
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Add Game Form State
+  const [showAddGame, setShowAddGame] = useState(false);
+  const [newTitle, setNewTitle] = useState('');
+  const [newSubtitle, setNewSubtitle] = useState('');
+  const [newDev, setNewDev] = useState('SAMCORP Interactive');
+  const [newCat, setNewCat] = useState<GameCategory>('Action');
+  const [newPrice, setNewPrice] = useState(200);
+  const [newDesc, setNewDesc] = useState('');
+  const [newCover, setNewCover] = useState('');
+
+  // Edit Selected Game State
+  const [editTitle, setEditTitle] = useState('');
+  const [editDeveloper, setEditDeveloper] = useState('');
+  const [editCategory, setEditCategory] = useState<GameCategory>('Racing');
+  const [editShortDesc, setEditShortDesc] = useState('');
+  const [editFullDesc, setEditFullDesc] = useState('');
+  const [editVideoUrl, setEditVideoUrl] = useState('');
+  const [editScreenshotsText, setEditScreenshotsText] = useState('');
+  const [editionDrafts, setEditionDrafts] = useState<
+    Record<
+      string,
+      {
+        priceKsh: number;
+        version: string;
+        releaseDate: string;
+        releaseNotes: string;
+        availability: 'available' | 'coming-soon';
+        fileSizeLabel: string;
+      }
+    >
+  >({});
+  const [stagedBuildFiles, setStagedBuildFiles] = useState<Record<string, File | null>>({});
+  const [uploadProgress, setUploadProgress] = useState<Record<string, number>>({});
+  const [uploadingEditions, setUploadingEditions] = useState<Record<string, boolean>>({});
+  const [buildErrors, setBuildErrors] = useState<Record<string, string | null>>({});
+  const [savingBuildId, setSavingBuildId] = useState<string | null>(null);
+  const [deletingBuildId, setDeletingBuildId] = useState<string | null>(null);
+  const [confirmDeleteBuildId, setConfirmDeleteBuildId] = useState<string | null>(null);
+  const [r2VerifyLoading, setR2VerifyLoading] = useState(false);
+  const [r2VerifyResult, setR2VerifyResult] = useState<R2RoundTripReport | null>(null);
+  const [dropZoneActive, setDropZoneActive] = useState(false);
+  const [dropZoneError, setDropZoneError] = useState<string | null>(null);
+  const [dropQueue, setDropQueue] = useState<QueuedBuildUpload[]>([]);
+  const uploadAbortControllersRef = useRef<Record<string, AbortController>>({});
+  const [updateNoteVersion, setUpdateNoteVersion] = useState('');
+  const [updateNoteSummary, setUpdateNoteSummary] = useState('');
+
+  // Announcement Form
+  const [annTitle, setAnnTitle] = useState('');
+  const [annCat, setAnnCat] = useState<Announcement['category']>('Release');
+  const [annBody, setAnnBody] = useState('');
+  const [annPinned, setAnnPinned] = useState(false);
+
+  useEffect(() => {
+    api
+      .getAdminStatus(adminToken)
+      .then(setStatus)
+      .catch(() => {
+        setStatus({ envPasscodeConfigured: false, claimed: false, authenticated: false });
+      });
+  }, [adminToken]);
+
+  async function loadOverview(token: string, preserveActiveUploads = false) {
+    try {
+      const data = await api.getAdminOverview(token);
+      setOverview(data);
+      if (data.games.length > 0 && !selectedGameId) {
+        syncEditorWithGame(data.games[0], preserveActiveUploads);
+      } else if (selectedGameId) {
+        const found = data.games.find((g) => g.id === selectedGameId) || data.games[0];
+        if (found) syncEditorWithGame(found, preserveActiveUploads);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load admin overview.');
+    }
+  }
+
+  useEffect(() => {
+    if (adminToken) {
+      loadOverview(adminToken);
+    }
+  }, [adminToken]);
+
+  function syncEditorWithGame(game: GameProduct, preserveActiveUploads = false) {
+    const isSwitchingGame = selectedGameId !== '' && selectedGameId !== game.id;
+    setSelectedGameId(game.id);
+    setEditTitle(game.title);
+    setEditDeveloper(game.developer);
+    setEditCategory(game.category);
+    setEditShortDesc(game.shortDescription);
+    setEditFullDesc(game.fullDescription);
+    setEditVideoUrl(game.videoUrl || '');
+    setEditScreenshotsText(game.screenshots.join('\n'));
+    const drafts: Record<
+      string,
+      {
+        priceKsh: number;
+        version: string;
+        releaseDate: string;
+        releaseNotes: string;
+        availability: 'available' | 'coming-soon';
+        fileSizeLabel: string;
+      }
+    > = {};
+    for (const ed of game.editions) {
+      drafts[ed.id] = {
+        priceKsh: ed.priceKsh,
+        version: ed.version,
+        releaseDate: ed.releaseDate || 'TBA',
+        releaseNotes: ed.releaseNotes || '',
+        availability: ed.availability,
+        fileSizeLabel: ed.fileSizeLabel,
+      };
+    }
+    setEditionDrafts(drafts);
+
+    if (!preserveActiveUploads || isSwitchingGame) {
+      Object.values(uploadAbortControllersRef.current).forEach((ctrl) => ctrl.abort());
+      uploadAbortControllersRef.current = {};
+      setStagedBuildFiles({});
+      setUploadProgress({});
+      setUploadingEditions({});
+      setBuildErrors({});
+      setConfirmDeleteBuildId(null);
+      setDropQueue([]);
+      setDropZoneError(null);
+    }
+  }
+
+  async function handleAdminAuth(e: FormEvent) {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthLoading(true);
+    try {
+      const needsClaim = status && !status.envPasscodeConfigured && !status.claimed;
+      const res = needsClaim
+        ? await api.claimAdmin(passcode)
+        : await api.loginAdmin(passcode);
+      onAdminAuthenticated(res.token);
+      setPasscode('');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Admin authentication failed.');
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  async function handleAddGame(e: FormEvent) {
+    e.preventDefault();
+    if (!adminToken) return;
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const res = await api.createGame(adminToken, {
+        title: newTitle,
+        subtitle: newSubtitle || 'Digital PC & Mobile Edition',
+        developer: newDev,
+        category: newCat,
+        shortDescription: newDesc,
+        fullDescription: newDesc,
+        windowsFullPrice: Number(newPrice) || 0,
+        coverImage: newCover.trim() || undefined,
+      });
+      setNewTitle('');
+      setNewSubtitle('');
+      setNewDesc('');
+      setNewCover('');
+      setShowAddGame(false);
+      await loadOverview(adminToken);
+      syncEditorWithGame(res.game);
+      onCatalogMutated();
+      setFeedback(`Added "${res.game.title}" to the store catalog.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not create game.');
+    }
+  }
+
+  async function handleSaveGame(e: FormEvent) {
+    e.preventDefault();
+    if (!adminToken || !selectedGameId) return;
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const screenshots = editScreenshotsText
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const payload: Record<string, unknown> = {
+        title: editTitle,
+        developer: editDeveloper,
+        category: editCategory,
+        shortDescription: editShortDesc,
+        fullDescription: editFullDesc,
+        videoUrl: editVideoUrl,
+        screenshots,
+      };
+
+      if (updateNoteVersion.trim() && updateNoteSummary.trim()) {
+        payload.newUpdateNote = {
+          version: updateNoteVersion.trim(),
+          summary: updateNoteSummary.trim(),
+          changes: [`Published version ${updateNoteVersion.trim()} update via SAMCORP Admin.`],
+        };
+      }
+
+      await api.updateGame(adminToken, selectedGameId, payload);
+      setUpdateNoteVersion('');
+      setUpdateNoteSummary('');
+      await loadOverview(adminToken);
+      onCatalogMutated();
+      setFeedback('Game catalog metadata and media saved.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update game.');
+    }
+  }
+
+  async function handleSaveBuildMetadata(editionId: EditionKey) {
+    if (!adminToken || !selectedGameId) return;
+    const draft = editionDrafts[editionId];
+    if (!draft) return;
+
+    setSavingBuildId(editionId);
+    setBuildErrors((prev) => ({ ...prev, [editionId]: null }));
+    setErrorMsg(null);
+    setFeedback(null);
+
+    try {
+      await api.updateGame(adminToken, selectedGameId, {
+        editions: [
+          {
+            id: editionId,
+            priceKsh: Number(draft.priceKsh) || 0,
+            version: draft.version.trim() || '1.0.0',
+            releaseDate: draft.releaseDate.trim() || 'TBA',
+            releaseNotes: draft.releaseNotes.trim(),
+            availability: draft.availability,
+            fileSizeLabel: draft.fileSizeLabel.trim() || 'TBA',
+          },
+        ],
+      });
+      await loadOverview(adminToken);
+      onCatalogMutated();
+      setFeedback(`Saved build details for ${EDITION_BUILD_META[editionId].heading}.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save build metadata.';
+      setBuildErrors((prev) => ({ ...prev, [editionId]: msg }));
+    } finally {
+      setSavingBuildId(null);
+    }
+  }
+
+  async function handleDeleteGame(game: GameProduct) {
+    if (!adminToken) return;
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      await api.deleteGame(adminToken, game.id);
+      setSelectedGameId('');
+      await loadOverview(adminToken);
+      onCatalogMutated();
+      setFeedback(`Removed "${game.title}" from catalog.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not delete game.');
+    }
+  }
+
+  function handleSelectBuildFile(editionId: EditionKey, event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0] || null;
+    setBuildErrors((prev) => ({ ...prev, [editionId]: null }));
+    if (file) {
+      const meta = EDITION_BUILD_META[editionId];
+      if (!file.name.toLowerCase().endsWith(meta.requiredExt)) {
+        setBuildErrors((prev) => ({
+          ...prev,
+          [editionId]: `Invalid file type for ${meta.heading}. Select a ${meta.extLabel} file.`,
+        }));
+        event.target.value = '';
+        return;
+      }
+      if (file.size > 2 * 1024 * 1024 * 1024) {
+        setBuildErrors((prev) => ({
+          ...prev,
+          [editionId]:
+            'Selected build exceeds the 2 GB browser upload limit. Use `wrangler r2 object put` for multi-gigabyte archives.',
+        }));
+        event.target.value = '';
+        return;
+      }
+    }
+    setStagedBuildFiles((prev) => ({ ...prev, [editionId]: file }));
+    event.target.value = '';
+  }
+
+  async function handleVerifyR2Connection() {
+    if (!adminToken) return;
+    setR2VerifyLoading(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.runR2SelfTest(adminToken);
+      if (res && res.steps && res.steps.connect) {
+        setR2VerifyResult(res);
+      } else {
+        setR2VerifyResult({
+          timestamp: new Date().toISOString(),
+          bucketName: overview?.storageStatus?.bucketName || null,
+          allPassed: false,
+          steps: {
+            connect: {
+              ok: false,
+              error: 'Received an unexpected R2 diagnostic response format from server.',
+            },
+            upload: { ok: false },
+            retrieve: { ok: false },
+            delete: { ok: false },
+          },
+        });
+      }
+    } catch (err) {
+      const payload = (err as { payload?: R2RoundTripReport })?.payload;
+      if (payload && payload.steps && payload.steps.connect) {
+        setR2VerifyResult(payload);
+      } else {
+        setR2VerifyResult({
+          timestamp: new Date().toISOString(),
+          bucketName: overview?.storageStatus?.bucketName || null,
+          allPassed: false,
+          steps: {
+            connect: {
+              ok: false,
+              error: err instanceof Error ? err.message : 'Unable to run R2 self-test.',
+            },
+            upload: { ok: false },
+            retrieve: { ok: false },
+            delete: { ok: false },
+          },
+        });
+      }
+    } finally {
+      setR2VerifyLoading(false);
+    }
+  }
+
+  async function handleUploadBuildToR2(editionId: EditionKey) {
+    const file = stagedBuildFiles[editionId];
+    if (!file || !adminToken || !selectedGameId) return;
+
+    const draft = editionDrafts[editionId];
+    setUploadingEditions((prev) => ({ ...prev, [editionId]: true }));
+    setUploadProgress((prev) => ({ ...prev, [editionId]: 0 }));
+    setBuildErrors((prev) => ({ ...prev, [editionId]: null }));
+    setErrorMsg(null);
+    setFeedback(null);
+
+    try {
+      await api.uploadEditionBuild(adminToken, selectedGameId, editionId, {
+        file,
+        version: draft?.version || '1.0.0',
+        releaseDate: draft?.releaseDate || new Date().toISOString().slice(0, 10),
+        releaseNotes: draft?.releaseNotes || '',
+        availability: draft?.availability || 'available',
+        priceKsh: Number(draft?.priceKsh ?? 0),
+        onProgress: (percent) => {
+          setUploadProgress((prev) => ({ ...prev, [editionId]: percent }));
+        },
+      });
+
+      setStagedBuildFiles((prev) => ({ ...prev, [editionId]: null }));
+      await loadOverview(adminToken, true);
+      onCatalogMutated();
+      setFeedback(
+        `Uploaded private build "${file.name}" to Cloudflare R2 for ${EDITION_BUILD_META[editionId].heading}.`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Build upload failed.';
+      setBuildErrors((prev) => ({ ...prev, [editionId]: msg }));
+      setErrorMsg(msg);
+    } finally {
+      setUploadingEditions((prev) => ({ ...prev, [editionId]: false }));
+    }
+  }
+
+  function enqueueBuildFiles(files: FileList | File[]) {
+    setDropZoneError(null);
+    const incoming = Array.from(files);
+    if (incoming.length === 0) return;
+
+    const rejectedNames: string[] = [];
+    const oversizedNames: string[] = [];
+    const validFiles: File[] = [];
+
+    for (const file of incoming) {
+      const lower = file.name.toLowerCase();
+      if (!lower.endsWith('.zip') && !lower.endsWith('.apk')) {
+        rejectedNames.push(file.name);
+        continue;
+      }
+      if (file.size > 2 * 1024 * 1024 * 1024) {
+        oversizedNames.push(file.name);
+        continue;
+      }
+      validFiles.push(file);
+    }
+
+    const warnings: string[] = [];
+    if (rejectedNames.length > 0) {
+      warnings.push(
+        `Skipped unsupported file(s): ${rejectedNames.join(', ')}. Only Windows .zip and Android .apk builds are allowed.`
+      );
+    }
+    if (oversizedNames.length > 0) {
+      warnings.push(
+        `Skipped file(s) over 2 GB limit: ${oversizedNames.join(', ')}. Use wrangler r2 object put for multi-GB archives.`
+      );
+    }
+    if (warnings.length > 0) {
+      setDropZoneError(warnings.join(' '));
+    }
+
+    if (validFiles.length === 0) return;
+
+    setDropQueue((prev) => {
+      const usedEditions = new Set<EditionKey>(
+        prev.filter((item) => item.status !== 'completed').map((item) => item.editionId)
+      );
+      const nextItems: QueuedBuildUpload[] = [];
+
+      for (const file of validFiles) {
+        const assignedEdition = assignEditionForDroppedFile(file.name, usedEditions);
+        if (!assignedEdition) continue;
+        usedEditions.add(assignedEdition);
+        nextItems.push({
+          queueId: `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          file,
+          editionId: assignedEdition,
+          status: 'queued',
+          progress: 0,
+          loadedBytes: 0,
+          totalBytes: file.size,
+          error: null,
+        });
+      }
+
+      return [...prev, ...nextItems];
+    });
+  }
+
+  function handleDropZoneDragOver(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!dropZoneActive) setDropZoneActive(true);
+  }
+
+  function handleDropZoneDragLeave(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setDropZoneActive(false);
+  }
+
+  function handleDropZoneDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    setDropZoneActive(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      enqueueBuildFiles(e.dataTransfer.files);
+    }
+  }
+
+  function handleQueueTargetChange(queueId: string, nextEdition: EditionKey) {
+    setDropQueue((prev) =>
+      prev.map((item) =>
+        item.queueId === queueId
+          ? {
+              ...item,
+              editionId: nextEdition,
+              error: null,
+              status: item.status === 'failed' || item.status === 'cancelled' ? 'queued' : item.status,
+            }
+          : item
+      )
+    );
+  }
+
+  function handleCancelOrRemoveQueueItem(item: QueuedBuildUpload) {
+    if (item.status === 'uploading') {
+      uploadAbortControllersRef.current[item.queueId]?.abort();
+      return;
+    }
+    setDropQueue((prev) => prev.filter((q) => q.queueId !== item.queueId));
+  }
+
+  async function executeSingleQueuedUpload(item: QueuedBuildUpload): Promise<boolean> {
+    if (!adminToken || !selectedGameId) return false;
+
+    const meta = EDITION_BUILD_META[item.editionId];
+    if (!item.file.name.toLowerCase().endsWith(meta.requiredExt)) {
+      setDropQueue((prev) =>
+        prev.map((q) =>
+          q.queueId === item.queueId
+            ? {
+                ...q,
+                status: 'failed',
+                error: `File "${item.file.name}" requires ${meta.extLabel} for ${meta.heading}.`,
+              }
+            : q
+        )
+      );
+      return false;
+    }
+
+    const controller = new AbortController();
+    uploadAbortControllersRef.current[item.queueId] = controller;
+    const draft = editionDrafts[item.editionId];
+
+    setUploadingEditions((prev) => ({ ...prev, [item.editionId]: true }));
+    setUploadProgress((prev) => ({ ...prev, [item.editionId]: 0 }));
+    setBuildErrors((prev) => ({ ...prev, [item.editionId]: null }));
+    setDropQueue((prev) =>
+      prev.map((q) =>
+        q.queueId === item.queueId
+          ? {
+              ...q,
+              status: 'uploading',
+              progress: 0,
+              loadedBytes: 0,
+              totalBytes: item.file.size,
+              error: null,
+            }
+          : q
+      )
+    );
+
+    try {
+      await api.uploadEditionBuild(adminToken, selectedGameId, item.editionId, {
+        file: item.file,
+        version: draft?.version || '1.0.0',
+        releaseDate: draft?.releaseDate || new Date().toISOString().slice(0, 10),
+        releaseNotes: draft?.releaseNotes || '',
+        availability: draft?.availability || 'available',
+        priceKsh: Number(draft?.priceKsh ?? 0),
+        signal: controller.signal,
+        onProgress: (percent, loadedBytes, totalBytes) => {
+          setUploadProgress((prev) => ({ ...prev, [item.editionId]: percent }));
+          setDropQueue((prev) =>
+            prev.map((q) =>
+              q.queueId === item.queueId
+                ? { ...q, progress: percent, loadedBytes, totalBytes }
+                : q
+            )
+          );
+        },
+      });
+
+      setDropQueue((prev) =>
+        prev.map((q) =>
+          q.queueId === item.queueId
+            ? {
+                ...q,
+                status: 'completed',
+                progress: 100,
+                loadedBytes: item.file.size,
+                totalBytes: item.file.size,
+                error: null,
+              }
+            : q
+        )
+      );
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Build upload failed.';
+      const wasCancelled = controller.signal.aborted || msg === 'Build upload cancelled.';
+      setDropQueue((prev) =>
+        prev.map((q) =>
+          q.queueId === item.queueId
+            ? {
+                ...q,
+                status: wasCancelled ? 'cancelled' : 'failed',
+                error: msg,
+              }
+            : q
+        )
+      );
+      if (!wasCancelled) {
+        setBuildErrors((prev) => ({ ...prev, [item.editionId]: msg }));
+      }
+      return false;
+    } finally {
+      delete uploadAbortControllersRef.current[item.queueId];
+      setUploadingEditions((prev) => ({ ...prev, [item.editionId]: false }));
+    }
+  }
+
+  async function handleUploadQueuedBatch(targetIds?: string[]) {
+    if (!adminToken || !selectedGameId) return;
+    setDropZoneError(null);
+    setErrorMsg(null);
+    setFeedback(null);
+
+    const eligible = dropQueue.filter((item) => {
+      if (targetIds && !targetIds.includes(item.queueId)) return false;
+      return item.status === 'queued' || item.status === 'failed' || item.status === 'cancelled';
+    });
+
+    if (eligible.length === 0) return;
+
+    const seenTargets = new Map<EditionKey, string>();
+    const duplicateIds = new Set<string>();
+    for (const item of eligible) {
+      if (uploadingEditions[item.editionId]) {
+        duplicateIds.add(item.queueId);
+        continue;
+      }
+      if (seenTargets.has(item.editionId)) {
+        duplicateIds.add(item.queueId);
+      } else {
+        seenTargets.set(item.editionId, item.queueId);
+      }
+    }
+
+    if (duplicateIds.size > 0) {
+      setDropQueue((prev) =>
+        prev.map((q) =>
+          duplicateIds.has(q.queueId)
+            ? {
+                ...q,
+                status: 'failed',
+                error: `Edition "${EDITION_BUILD_META[q.editionId].heading}" already has an upload in this batch. Choose another edition.`,
+              }
+            : q
+        )
+      );
+    }
+
+    const runnable = eligible.filter((item) => !duplicateIds.has(item.queueId));
+    if (runnable.length === 0) return;
+
+    const results = await Promise.allSettled(
+      runnable.map((item) => executeSingleQueuedUpload(item))
+    );
+
+    const successCount = results.filter(
+      (r) => r.status === 'fulfilled' && r.value === true
+    ).length;
+
+    if (successCount > 0) {
+      await loadOverview(adminToken, true);
+      onCatalogMutated();
+      setFeedback(
+        `Uploaded ${successCount} private build${successCount === 1 ? '' : 's'} to Cloudflare R2.`
+      );
+    }
+  }
+
+  async function handleDeleteBuild(editionId: EditionKey) {
+    if (!adminToken || !selectedGameId) return;
+    setDeletingBuildId(editionId);
+    setBuildErrors((prev) => ({ ...prev, [editionId]: null }));
+    setErrorMsg(null);
+    setFeedback(null);
+
+    try {
+      await api.deleteEditionBuild(adminToken, selectedGameId, editionId);
+      setConfirmDeleteBuildId(null);
+      setStagedBuildFiles((prev) => ({ ...prev, [editionId]: null }));
+      await loadOverview(adminToken);
+      onCatalogMutated();
+      setFeedback(
+        `Deleted private build from Cloudflare R2 for ${EDITION_BUILD_META[editionId].heading}.`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete build.';
+      setBuildErrors((prev) => ({ ...prev, [editionId]: msg }));
+      setErrorMsg(msg);
+    } finally {
+      setDeletingBuildId(null);
+    }
+  }
+
+  async function handlePublishAnnouncement(e: FormEvent) {
+    e.preventDefault();
+    if (!adminToken) return;
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      await api.createAnnouncement(adminToken, {
+        title: annTitle,
+        category: annCat,
+        body: annBody,
+        pinned: annPinned,
+      });
+      setAnnTitle('');
+      setAnnBody('');
+      setAnnPinned(false);
+      await loadOverview(adminToken);
+      onCatalogMutated();
+      setFeedback('Announcement published to storefront.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not publish announcement.');
+    }
+  }
+
+  async function handleDeleteAnnouncement(id: string) {
+    if (!adminToken) return;
+    try {
+      await api.deleteAnnouncement(adminToken, id);
+      await loadOverview(adminToken);
+      onCatalogMutated();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not delete announcement.');
+    }
+  }
+
+  async function handleTicketStatus(id: string, nextStatus: 'open' | 'in-review' | 'resolved') {
+    if (!adminToken) return;
+    try {
+      await api.updateTicketStatus(adminToken, id, nextStatus);
+      await loadOverview(adminToken);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not update ticket.');
+    }
+  }
+
+  if (!adminToken) {
+    const isClaimFlow = status && !status.envPasscodeConfigured && !status.claimed;
+    return (
+      <div className="mx-auto max-w-md px-4 py-16 sm:px-6">
+        <div className="rounded-2xl border border-zinc-800 bg-[#121216] p-6 sm:p-8">
+          <div className="mb-5 flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900">
+              <Lock className="h-5 w-5 text-zinc-200" />
+            </div>
+            <div>
+              <h1 className="font-display text-xl font-semibold text-zinc-100">
+                {isClaimFlow ? 'Claim Admin Access' : 'Admin Dashboard Sign In'}
+              </h1>
+              <p className="text-xs text-zinc-400">
+                {isClaimFlow
+                  ? 'First-run setup: choose an Admin passcode (min 8 chars).'
+                  : 'Enter your server-verified SAMCORP Admin passcode.'}
+              </p>
+            </div>
+          </div>
+
+          {authError && (
+            <div className="mb-4 rounded-lg border border-red-900/70 bg-red-950/40 px-3.5 py-2.5 text-xs text-red-200">
+              {authError}
+            </div>
+          )}
+
+          <form onSubmit={handleAdminAuth} className="space-y-4">
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-zinc-300" htmlFor="admin-pass">
+                {isClaimFlow ? 'New Admin Passcode' : 'Admin Passcode'}
+              </label>
+              <input
+                id="admin-pass"
+                type="password"
+                required
+                minLength={isClaimFlow ? 8 : 1}
+                value={passcode}
+                onChange={(e) => setPasscode(e.target.value)}
+                placeholder="••••••••••••"
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 focus:border-zinc-500 focus:outline-none"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={authLoading}
+              className="min-h-[44px] w-full rounded-lg bg-zinc-100 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-white disabled:opacity-50"
+            >
+              {authLoading
+                ? 'Verifying...'
+                : isClaimFlow
+                  ? 'Set Admin Passcode & Enter'
+                  : 'Unlock Admin Dashboard'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  const selectedGame = overview?.games.find((g) => g.id === selectedGameId) || null;
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-8 px-4 py-8 pb-16 sm:px-6">
+      <div className="flex flex-col gap-4 border-b border-zinc-800 pb-6 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="font-display text-3xl font-bold text-zinc-100">
+            SAMCORP Admin Console
+          </h1>
+          <p className="mt-1 text-xs text-zinc-400">
+            Manage catalog games, pricing, private Windows/Android builds, versions, orders, and
+            announcements.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={onAdminLogout}
+          className="min-h-[40px] self-start rounded-lg border border-zinc-700 px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 sm:self-auto"
+        >
+          Lock Admin Session
+        </button>
+      </div>
+
+      {/* Navigation Tabs */}
+      <div className="flex flex-wrap gap-1.5 rounded-lg border border-zinc-800 bg-[#121216] p-1">
+        {(
+          [
+            { id: 'catalog', label: 'Games & Builds', icon: Gamepad2 },
+            { id: 'orders', label: 'Orders & Customers', icon: ShoppingBag },
+            { id: 'announcements', label: 'Announcements', icon: Megaphone },
+            { id: 'tickets', label: 'Support Tickets', icon: LifeBuoy },
+          ] as const
+        ).map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              className={`inline-flex min-h-[40px] items-center gap-2 rounded-md px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                tab === item.id
+                  ? 'bg-zinc-100 text-zinc-950'
+                  : 'text-zinc-400 hover:text-zinc-100'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {feedback && (
+        <div className="rounded-lg border border-emerald-900/70 bg-emerald-950/30 px-4 py-3 text-xs text-emerald-200">
+          {feedback}
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="rounded-lg border border-red-900/70 bg-red-950/40 px-4 py-3 text-xs text-red-200">
+          {errorMsg}
+        </div>
+      )}
+
+      {/* Tab 1: Catalog & Builds */}
+      {tab === 'catalog' && overview && (
+        <div className="space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="font-display text-lg font-semibold text-zinc-100">
+              Catalog Titles ({overview.games.length})
+            </h2>
+            <button
+              type="button"
+              onClick={() => setShowAddGame((v) => !v)}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-white"
+            >
+              <Plus className="h-4 w-4" />
+              {showAddGame ? 'Cancel New Game' : 'Add Game'}
+            </button>
+          </div>
+
+          {showAddGame && (
+            <form
+              onSubmit={handleAddGame}
+              className="grid grid-cols-1 gap-4 rounded-xl border border-zinc-800 bg-[#121216] p-6 sm:grid-cols-2"
+            >
+              <div className="sm:col-span-2">
+                <h3 className="font-display text-base font-semibold text-zinc-100">
+                  Add New Game to SAMCORP Store
+                </h3>
+              </div>
+              <input
+                type="text"
+                required
+                value={newTitle}
+                onChange={(e) => setNewTitle(e.target.value)}
+                placeholder="Game Title"
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100"
+              />
+              <input
+                type="text"
+                value={newSubtitle}
+                onChange={(e) => setNewSubtitle(e.target.value)}
+                placeholder="Subtitle"
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100"
+              />
+              <input
+                type="text"
+                required
+                value={newDev}
+                onChange={(e) => setNewDev(e.target.value)}
+                placeholder="Developer Studio"
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100"
+              />
+              <div className="grid grid-cols-2 gap-3">
+                <select
+                  value={newCat}
+                  onChange={(e) => setNewCat(e.target.value as GameCategory)}
+                  className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2.5 text-sm text-zinc-100"
+                >
+                  <option value="Racing">Racing</option>
+                  <option value="Action">Action</option>
+                  <option value="Tactical">Tactical</option>
+                  <option value="Simulation">Simulation</option>
+                </select>
+                <input
+                  type="number"
+                  min={0}
+                  value={newPrice}
+                  onChange={(e) => setNewPrice(Number(e.target.value))}
+                  placeholder="Windows Full (KSh)"
+                  className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2.5 font-mono text-sm text-zinc-100"
+                />
+              </div>
+              <input
+                type="text"
+                value={newCover}
+                onChange={(e) => setNewCover(e.target.value)}
+                placeholder="Optional Cover Image URL (leave blank for SAMCORP SVG art)"
+                className="sm:col-span-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100"
+              />
+              <textarea
+                rows={3}
+                required
+                value={newDesc}
+                onChange={(e) => setNewDesc(e.target.value)}
+                placeholder="Game description..."
+                className="sm:col-span-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100"
+              />
+              <div className="sm:col-span-2">
+                <button
+                  type="submit"
+                  className="min-h-[42px] rounded-lg bg-zinc-100 px-5 py-2 text-xs font-semibold text-zinc-950 hover:bg-white"
+                >
+                  Create Game Entry
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+            {/* Game Selector List */}
+            <div className="space-y-2 lg:col-span-4">
+              {overview.games.map((g) => (
+                <div
+                  key={g.id}
+                  className={`flex items-center justify-between gap-2 rounded-xl border p-3.5 transition-colors ${
+                    selectedGameId === g.id
+                      ? 'border-zinc-300 bg-zinc-900'
+                      : 'border-zinc-800 bg-[#121216] hover:border-zinc-700'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => syncEditorWithGame(g)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div className="truncate font-display text-sm font-semibold text-zinc-100">
+                      {g.title}
+                    </div>
+                    <div className="text-xs text-zinc-400">
+                      {g.developer} · {g.category}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteGame(g)}
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-zinc-500 hover:bg-red-950/50 hover:text-red-300"
+                    title={`Delete ${g.title}`}
+                    aria-label={`Delete ${g.title}`}
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            {/* Selected Game Editor & Separate Build Management */}
+            {selectedGame && (
+              <div className="space-y-6 lg:col-span-8">
+                {/* 1. Game Metadata & Media Editor */}
+                <form
+                  onSubmit={handleSaveGame}
+                  className="space-y-6 rounded-xl border border-zinc-800 bg-[#121216] p-6"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-4">
+                    <div>
+                      <h3 className="font-display text-lg font-semibold text-zinc-100">
+                        Edit {selectedGame.title} — Storefront Metadata
+                      </h3>
+                      <p className="mt-0.5 text-xs text-zinc-400">
+                        Catalogue descriptions, screenshots, trailer links, and changelog notes.
+                      </p>
+                    </div>
+                    <button
+                      type="submit"
+                      className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-white"
+                    >
+                      <Save className="h-4 w-4" />
+                      Save Metadata
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                    <div>
+                      <label className="mb-1 block text-xs text-zinc-400">Title</label>
+                      <input
+                        type="text"
+                        value={editTitle}
+                        onChange={(e) => setEditTitle(e.target.value)}
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-zinc-400">Developer</label>
+                      <input
+                        type="text"
+                        value={editDeveloper}
+                        onChange={(e) => setEditDeveloper(e.target.value)}
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-zinc-400">Category</label>
+                      <select
+                        value={editCategory}
+                        onChange={(e) => setEditCategory(e.target.value as GameCategory)}
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
+                      >
+                        <option value="Racing">Racing</option>
+                        <option value="Action">Action</option>
+                        <option value="Tactical">Tactical</option>
+                        <option value="Simulation">Simulation</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs text-zinc-400">Short Summary</label>
+                    <textarea
+                      rows={2}
+                      value={editShortDesc}
+                      onChange={(e) => setEditShortDesc(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs text-zinc-400">Full Description</label>
+                    <textarea
+                      rows={3}
+                      value={editFullDesc}
+                      onChange={(e) => setEditFullDesc(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs text-zinc-400">
+                        Screenshots (one URL per line)
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={editScreenshotsText}
+                        onChange={(e) => setEditScreenshotsText(e.target.value)}
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-zinc-400">
+                        Trailer / Gameplay Video URL (https://...)
+                      </label>
+                      <input
+                        type="url"
+                        value={editVideoUrl}
+                        onChange={(e) => setEditVideoUrl(e.target.value)}
+                        placeholder="https://..."
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Publish Version Update Note */}
+                  <div className="grid grid-cols-1 gap-3 border-t border-zinc-800 pt-5 sm:grid-cols-3">
+                    <div className="sm:col-span-3">
+                      <h4 className="font-display text-sm font-semibold text-zinc-100">
+                        Log New Version Update Note (Optional)
+                      </h4>
+                    </div>
+                    <input
+                      type="text"
+                      value={updateNoteVersion}
+                      onChange={(e) => setUpdateNoteVersion(e.target.value)}
+                      placeholder="e.g. 1.4.3"
+                      className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100"
+                    />
+                    <input
+                      type="text"
+                      value={updateNoteSummary}
+                      onChange={(e) => setUpdateNoteSummary(e.target.value)}
+                      placeholder="Update changelog summary..."
+                      className="sm:col-span-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
+                    />
+                  </div>
+                </form>
+
+                {/* 2. Separate BUILD MANAGEMENT Section */}
+                <section
+                  aria-label="Build Management"
+                  className="space-y-5 rounded-xl border border-zinc-800 bg-[#121216] p-6"
+                >
+                  <div className="flex flex-col gap-3 border-b border-zinc-800 pb-4 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <HardDrive className="h-4 w-4 text-zinc-300" />
+                        <h3 className="font-display text-lg font-semibold uppercase tracking-wide text-zinc-100">
+                          BUILD MANAGEMENT — {selectedGame.title}
+                        </h3>
+                      </div>
+                      <p className="mt-1 text-xs text-zinc-400">
+                        Upload and manage private game binaries outside public website assets
+                        via Cloudflare R2 private storage.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div
+                        className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium whitespace-nowrap ${
+                          overview.storageStatus?.connected
+                            ? 'border-emerald-800/70 bg-emerald-950/30 text-emerald-200'
+                            : 'border-amber-800/70 bg-amber-950/30 text-amber-200'
+                        }`}
+                      >
+                        {overview.storageStatus?.connected ? (
+                          <>
+                            <ShieldCheck className="h-4 w-4 shrink-0" />
+                            <span>R2 Configured: {overview.storageStatus.bucketName}</span>
+                          </>
+                        ) : (
+                          <>
+                            <ShieldAlert className="h-4 w-4 shrink-0" />
+                            <span>R2 Storage Disconnected</span>
+                          </>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={r2VerifyLoading}
+                        onClick={handleVerifyR2Connection}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${r2VerifyLoading ? 'animate-spin' : ''}`} />
+                        {r2VerifyLoading ? 'Testing R2...' : 'Test R2 Bucket'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {r2VerifyResult && (
+                    <div
+                      className={`space-y-2.5 rounded-xl border px-4 py-3 text-xs ${
+                        r2VerifyResult.allPassed
+                          ? 'border-emerald-900/70 bg-emerald-950/25 text-emerald-200'
+                          : 'border-red-900/70 bg-red-950/30 text-red-200'
+                      }`}
+                    >
+                      <div className="font-semibold">
+                        {r2VerifyResult.allPassed
+                          ? `All 4 R2 integration checks passed for bucket "${r2VerifyResult.bucketName}".`
+                          : `Cloudflare R2 integration check encountered an error on bucket "${r2VerifyResult.bucketName || 'unconfigured'}".`}
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                        {(
+                          [
+                            {
+                              label: '1. Connect Bucket',
+                              step: r2VerifyResult.steps?.connect ?? { ok: false, error: 'Status unavailable.' },
+                            },
+                            {
+                              label: '2. Upload Test File',
+                              step: r2VerifyResult.steps?.upload ?? { ok: false },
+                            },
+                            {
+                              label: '3. Retrieve Signed URL',
+                              step: r2VerifyResult.steps?.retrieve ?? { ok: false },
+                            },
+                            {
+                              label: '4. Delete Test File',
+                              step: r2VerifyResult.steps?.delete ?? { ok: false },
+                            },
+                          ] as const
+                        ).map((item) => (
+                          <div
+                            key={item.label}
+                            className="rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-zinc-200">{item.label}</span>
+                              <span
+                                className={`font-mono text-[11px] ${
+                                  item.step.ok ? 'text-emerald-300' : 'text-red-300'
+                                }`}
+                              >
+                                {item.step.ok ? 'PASS' : 'FAIL'}
+                              </span>
+                            </div>
+                            {item.step.error && (
+                              <div className="mt-1 text-[11px] text-red-200/90">{item.step.error}</div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                      {!r2VerifyResult.allPassed && r2VerifyResult.diagnostics && (
+                        <div className="rounded-lg border border-amber-800/60 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200">
+                          <div className="font-semibold text-amber-100">Credential Diagnostics (Non-Secret)</div>
+                          <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                            {!r2VerifyResult.diagnostics.accountIdValidHex32 && (
+                              <li>
+                                <code className="font-mono">R2_ACCOUNT_ID</code> length is{' '}
+                                {r2VerifyResult.diagnostics.accountIdLength} (expected 32-char Cloudflare hex Account ID without URL/domain).
+                              </li>
+                            )}
+                            {!r2VerifyResult.diagnostics.accessKeyIdValidHex32 && (
+                              <li>
+                                <code className="font-mono">R2_ACCESS_KEY_ID</code> length is{' '}
+                                {r2VerifyResult.diagnostics.accessKeyIdLength} (expected 32-char hex R2 S3 Access Key ID).
+                              </li>
+                            )}
+                            {r2VerifyResult.diagnostics.accessKeyIdMatchesAccountId && (
+                              <li>
+                                <code className="font-mono">R2_ACCESS_KEY_ID</code> matches{' '}
+                                <code className="font-mono">R2_ACCOUNT_ID</code>. Paste the Access Key ID generated under R2 API Tokens, not your Account ID.
+                              </li>
+                            )}
+                            {!r2VerifyResult.diagnostics.secretAccessKeyValidHex64 && (
+                              <li>
+                                <code className="font-mono">R2_SECRET_ACCESS_KEY</code> length is{' '}
+                                {r2VerifyResult.diagnostics.secretAccessKeyLength} (expected 64-char hex R2 S3 Secret Access Key; verify you did not paste an Access Key ID or API Token value here).
+                              </li>
+                            )}
+                            {r2VerifyResult.diagnostics.secretMatchesAccessKeyId && (
+                              <li>
+                                <code className="font-mono">R2_SECRET_ACCESS_KEY</code> matches{' '}
+                                <code className="font-mono">R2_ACCESS_KEY_ID</code>. Paste the separate 64-character Secret Access Key from Cloudflare R2.
+                              </li>
+                            )}
+                            {r2VerifyResult.diagnostics.secretMatchesAccountId && (
+                              <li>
+                                <code className="font-mono">R2_SECRET_ACCESS_KEY</code> matches{' '}
+                                <code className="font-mono">R2_ACCOUNT_ID</code>. Paste the 64-character Secret Access Key from Cloudflare R2.
+                              </li>
+                            )}
+                            {r2VerifyResult.diagnostics.hasSurroundingQuotesOrSpaces && (
+                              <li>
+                                One or more <code className="font-mono">R2_*</code> secrets contain surrounding quotes or extra whitespace.
+                              </li>
+                            )}
+                            {r2VerifyResult.diagnostics.accountIdValidHex32 &&
+                              r2VerifyResult.diagnostics.accessKeyIdValidHex32 &&
+                              !r2VerifyResult.diagnostics.accessKeyIdMatchesAccountId &&
+                              r2VerifyResult.diagnostics.secretAccessKeyValidHex64 &&
+                              !r2VerifyResult.diagnostics.hasSurroundingQuotesOrSpaces && (
+                                <li>
+                                  Credential lengths match R2 format. Verify the R2 API Token has Object Read &amp; Write permissions for bucket{' '}
+                                  <code className="font-mono">{r2VerifyResult.bucketName}</code> and belongs to the configured Account ID.
+                                </li>
+                              )}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Cloudflare R2 Private Storage Connection Notice */}
+                  {overview.storageStatus && !overview.storageStatus.connected && (
+                    <div className="rounded-xl border border-amber-900/70 bg-amber-950/25 p-4 text-xs text-amber-100">
+                      <div className="font-semibold text-amber-200">
+                        Private Cloud Storage Not Connected — Uploads Will Not Be Faked
+                      </div>
+                      <p className="mt-1 leading-relaxed text-amber-100/90">
+                        Real build files are stored privately in Cloudflare R2 (never in{' '}
+                        <code className="rounded bg-zinc-900 px-1 py-0.5 font-mono text-[11px]">
+                          /public
+                        </code>
+                        ). To enable live binary uploads and signed 5-minute R2 download links,
+                        configure these server environment variables in{' '}
+                        <code className="rounded bg-zinc-900 px-1 py-0.5 font-mono text-[11px]">
+                          .env
+                        </code>{' '}
+                        and restart the server:
+                      </p>
+                      <div className="mt-2.5 flex flex-wrap gap-2 font-mono text-[11px]">
+                        {overview.storageStatus.missingVars.map((envVar) => (
+                          <span
+                            key={envVar}
+                            className="rounded border border-amber-700/70 bg-zinc-950 px-2 py-1 text-amber-200"
+                          >
+                            {envVar}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Multi-File Drag-and-Drop Concurrent R2 Upload Zone */}
+                  <div className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-950 p-5">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <h4 className="font-display text-sm font-semibold uppercase tracking-wide text-zinc-100">
+                          Batch Build Dropzone — Simultaneous R2 Upload
+                        </h4>
+                        <p className="mt-0.5 text-xs text-zinc-400">
+                          Drag and drop multiple Windows (.zip) and Android (.apk) builds together to upload them simultaneously with per-file progress tracking.
+                        </p>
+                      </div>
+                      {dropQueue.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {dropQueue.some((q) => q.status === 'completed') && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDropQueue((prev) =>
+                                  prev.filter((q) => q.status !== 'completed')
+                                )
+                              }
+                              className="min-h-[34px] rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+                            >
+                              Clear Completed
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={
+                              !dropQueue.some(
+                                (q) =>
+                                  q.status === 'queued' ||
+                                  q.status === 'failed' ||
+                                  q.status === 'cancelled'
+                              )
+                            }
+                            onClick={() => handleUploadQueuedBatch()}
+                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-zinc-100 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-white disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            <Upload className="h-3.5 w-3.5" />
+                            Upload All Queued ({dropQueue.filter((q) => q.status === 'queued' || q.status === 'failed' || q.status === 'cancelled').length})
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div
+                      onDragEnter={handleDropZoneDragOver}
+                      onDragOver={handleDropZoneDragOver}
+                      onDragLeave={handleDropZoneDragLeave}
+                      onDrop={handleDropZoneDrop}
+                      className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-7 text-center transition-colors ${
+                        dropZoneActive
+                          ? 'border-zinc-300 bg-zinc-900/80'
+                          : 'border-zinc-700 bg-[#121216] hover:border-zinc-500'
+                      }`}
+                    >
+                      <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-zinc-700 bg-zinc-950 text-zinc-200">
+                        <CloudUpload className="h-5 w-5" />
+                      </div>
+                      <p className="mt-3 text-sm font-medium text-zinc-100">
+                        {dropZoneActive
+                          ? 'Drop build files to add them to the R2 upload queue'
+                          : 'Drag & drop multiple Windows (.zip) or Android (.apk) build files here'}
+                      </p>
+                      <p className="mt-1 text-xs text-zinc-400">
+                        Filenames containing &ldquo;lite&rdquo;/&ldquo;demo&rdquo; or &ldquo;full&rdquo; auto-map to the matching edition tier. Max 2 GB per browser upload.
+                      </p>
+                      <label className="mt-4 inline-flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-100 hover:border-zinc-500 hover:bg-zinc-800">
+                        <FileArchive className="h-3.5 w-3.5" />
+                        <span>Select Multiple Build Files</span>
+                        <input
+                          type="file"
+                          multiple
+                          accept=".zip,.apk"
+                          className="sr-only"
+                          onChange={(ev) => {
+                            if (ev.target.files) {
+                              enqueueBuildFiles(ev.target.files);
+                            }
+                            ev.target.value = '';
+                          }}
+                        />
+                      </label>
+                    </div>
+
+                    {dropZoneError && (
+                      <div className="flex items-start gap-2 rounded-lg border border-amber-800/70 bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-200">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                        <span>{dropZoneError}</span>
+                      </div>
+                    )}
+
+                    {dropQueue.length > 0 && (
+                      <div className="space-y-2.5">
+                        {dropQueue.map((item) => {
+                          const compatibleEditions = getCompatibleEditionsForFile(item.file.name);
+                          const isBusy = item.status === 'uploading';
+                          const isDone = item.status === 'completed';
+                          const isError = item.status === 'failed';
+                          const isCancelled = item.status === 'cancelled';
+
+                          return (
+                            <div
+                              key={item.queueId}
+                              className={`space-y-2 rounded-xl border p-3.5 ${
+                                isDone
+                                  ? 'border-emerald-900/70 bg-emerald-950/15'
+                                  : isError
+                                    ? 'border-red-900/70 bg-red-950/20'
+                                    : 'border-zinc-800 bg-[#121216]'
+                              }`}
+                            >
+                              <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-2">
+                                    <FileArchive className="h-4 w-4 shrink-0 text-zinc-300" />
+                                    <span className="truncate font-mono text-xs font-semibold text-zinc-100">
+                                      {item.file.name}
+                                    </span>
+                                    <span className="shrink-0 font-mono text-[11px] text-zinc-400 tabular-nums">
+                                      ({formatCompactSize(item.file.size)})
+                                    </span>
+                                  </div>
+                                  <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px]">
+                                    <span
+                                      className={`inline-flex items-center gap-1 font-medium ${
+                                        isDone
+                                          ? 'text-emerald-300'
+                                          : isError
+                                            ? 'text-red-300'
+                                            : isCancelled
+                                              ? 'text-amber-300'
+                                              : isBusy
+                                                ? 'text-zinc-200'
+                                                : 'text-zinc-400'
+                                      }`}
+                                    >
+                                      {isDone && <CheckCircle2 className="h-3.5 w-3.5" />}
+                                      {isDone
+                                        ? 'Stored privately in R2'
+                                        : isBusy
+                                          ? `Uploading to R2 (${item.progress}%)`
+                                          : isError
+                                            ? 'Upload failed'
+                                            : isCancelled
+                                              ? 'Upload cancelled'
+                                              : 'Queued for R2 upload'}
+                                    </span>
+                                    <span className="font-mono text-zinc-500 tabular-nums">
+                                      {formatCompactSize(item.loadedBytes)} /{' '}
+                                      {formatCompactSize(item.totalBytes)}
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <select
+                                    aria-label={`Target edition for ${item.file.name}`}
+                                    disabled={isBusy || isDone}
+                                    value={item.editionId}
+                                    onChange={(e) =>
+                                      handleQueueTargetChange(
+                                        item.queueId,
+                                        e.target.value as EditionKey
+                                      )
+                                    }
+                                    className="min-h-[34px] rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 disabled:opacity-60"
+                                  >
+                                    {compatibleEditions.map((edKey) => (
+                                      <option key={edKey} value={edKey}>
+                                        {EDITION_BUILD_META[edKey].heading}
+                                      </option>
+                                    ))}
+                                  </select>
+
+                                  {(item.status === 'queued' || isError || isCancelled) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleUploadQueuedBatch([item.queueId])}
+                                      className="inline-flex min-h-[34px] items-center gap-1 rounded-md border border-zinc-600 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:bg-zinc-800"
+                                    >
+                                      <Upload className="h-3 w-3" />
+                                      {isError || isCancelled ? 'Retry' : 'Upload'}
+                                    </button>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCancelOrRemoveQueueItem(item)}
+                                    title={isBusy ? 'Cancel active upload' : 'Remove from queue'}
+                                    className={`inline-flex min-h-[34px] items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium ${
+                                      isBusy
+                                        ? 'border-red-900/70 bg-red-950/50 text-red-200 hover:bg-red-900/60'
+                                        : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
+                                    }`}
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                    {isBusy ? 'Cancel' : 'Remove'}
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* Individual File Progress Bar */}
+                              <div className="space-y-1">
+                                <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-900">
+                                  <div
+                                    className={`h-full transition-all duration-150 ${
+                                      isDone
+                                        ? 'bg-emerald-400'
+                                        : isError
+                                          ? 'bg-red-400'
+                                          : isCancelled
+                                            ? 'bg-amber-400'
+                                            : 'bg-zinc-200'
+                                    }`}
+                                    style={{ width: `${item.progress}%` }}
+                                  />
+                                </div>
+                                {item.error && (
+                                  <div className="text-[11px] text-red-200">{item.error}</div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 4 Edition Build Cards */}
+                  <div className="space-y-4">
+                    {(['windows-lite', 'windows-full', 'android-lite', 'android-full'] as EditionKey[]).map(
+                      (editionKey) => {
+                        const ed = selectedGame.editions.find((item) => item.id === editionKey);
+                        if (!ed) return null;
+
+                        const meta = EDITION_BUILD_META[ed.id];
+                        const draft = editionDrafts[ed.id] || {
+                          priceKsh: ed.priceKsh,
+                          version: ed.version,
+                          releaseDate: ed.releaseDate || 'TBA',
+                          releaseNotes: ed.releaseNotes || '',
+                          availability: ed.availability,
+                          fileSizeLabel: ed.fileSizeLabel,
+                        };
+                        const stagedFile = stagedBuildFiles[ed.id] || null;
+                        const isUploading = Boolean(uploadingEditions[ed.id]);
+                        const isSaving = savingBuildId === ed.id;
+                        const progressPct = uploadProgress[ed.id] ?? 0;
+                        const buildError = buildErrors[ed.id];
+
+                        return (
+                          <div
+                            key={ed.id}
+                            className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-950 p-5"
+                          >
+                            {/* Build Header */}
+                            <div className="flex flex-col gap-2 border-b border-zinc-800/80 pb-3 sm:flex-row sm:items-center sm:justify-between">
+                              <div className="flex items-center gap-2.5">
+                                {ed.platform === 'Windows' ? (
+                                  <Monitor className="h-4 w-4 text-zinc-300" />
+                                ) : (
+                                  <Smartphone className="h-4 w-4 text-zinc-300" />
+                                )}
+                                <div>
+                                  <h4 className="font-display text-sm font-semibold text-zinc-100">
+                                    {meta.heading}
+                                  </h4>
+                                  <div className="text-[11px] text-zinc-400">
+                                    {meta.tierTag} ·{' '}
+                                    {draft.priceKsh === 0
+                                      ? 'FREE DEMO (No payment required)'
+                                      : `KSh ${Number(draft.priceKsh || 0).toLocaleString()} (Verified purchase required)`}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                <span
+                                  className={`rounded border px-2 py-0.5 font-medium ${
+                                    draft.availability === 'available'
+                                      ? 'border-zinc-600 bg-zinc-900 text-zinc-100'
+                                      : 'border-zinc-800 bg-zinc-950 text-zinc-400'
+                                  }`}
+                                >
+                                  {draft.availability === 'available'
+                                    ? 'Status: Available'
+                                    : 'Status: Coming Soon'}
+                                </span>
+                                <span
+                                  className={`rounded border px-2 py-0.5 font-mono ${
+                                    ed.hasUploadedBuild && ed.storageProvider === 'cloudflare-r2'
+                                      ? 'border-emerald-800/70 bg-emerald-950/30 text-emerald-200'
+                                      : 'border-zinc-800 bg-zinc-950 text-zinc-400'
+                                  }`}
+                                >
+                                  {ed.hasUploadedBuild && ed.storageProvider === 'cloudflare-r2'
+                                    ? 'Private R2 Stored'
+                                    : 'No Private File'}
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Stored Private File Telemetry */}
+                            <div className="grid grid-cols-1 gap-2 rounded-lg border border-zinc-800/80 bg-[#121216] p-3 text-xs sm:grid-cols-3">
+                              <div>
+                                <div className="text-[11px] text-zinc-500">Stored File Name</div>
+                                <div className="mt-0.5 truncate font-mono text-zinc-200">
+                                  {ed.fileName || 'None uploaded'}
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-[11px] text-zinc-500">Stored File Size</div>
+                                <div className="mt-0.5 font-mono text-zinc-200 tabular-nums">
+                                  {ed.fileSizeBytes
+                                    ? formatFileSizeBytes(ed.fileSizeBytes)
+                                    : ed.fileSizeLabel || 'TBA'}
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-[11px] text-zinc-500">Private R2 Object Key</div>
+                                <div className="mt-0.5 truncate font-mono text-zinc-300">
+                                  {ed.r2ObjectKey || 'Pending Cloudflare R2 upload'}
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Build Metadata Fields */}
+                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                              <div>
+                                <label className="mb-1 block text-[11px] text-zinc-400">
+                                  Price (KSh, 0 = Free)
+                                </label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  value={draft.priceKsh}
+                                  onChange={(e) =>
+                                    setEditionDrafts((prev) => ({
+                                      ...prev,
+                                      [ed.id]: { ...draft, priceKsh: Number(e.target.value) },
+                                    }))
+                                  }
+                                  className="w-full rounded-md border border-zinc-800 bg-[#121216] px-2.5 py-1.5 font-mono text-xs text-zinc-100"
+                                />
+                              </div>
+
+                              <div>
+                                <label className="mb-1 block text-[11px] text-zinc-400">
+                                  Version Number
+                                </label>
+                                <input
+                                  type="text"
+                                  value={draft.version}
+                                  onChange={(e) =>
+                                    setEditionDrafts((prev) => ({
+                                      ...prev,
+                                      [ed.id]: { ...draft, version: e.target.value },
+                                    }))
+                                  }
+                                  placeholder="e.g. 1.4.2"
+                                  className="w-full rounded-md border border-zinc-800 bg-[#121216] px-2.5 py-1.5 font-mono text-xs text-zinc-100"
+                                />
+                              </div>
+
+                              <div>
+                                <label className="mb-1 block text-[11px] text-zinc-400">
+                                  Release Date
+                                </label>
+                                <input
+                                  type="text"
+                                  value={draft.releaseDate}
+                                  onChange={(e) =>
+                                    setEditionDrafts((prev) => ({
+                                      ...prev,
+                                      [ed.id]: { ...draft, releaseDate: e.target.value },
+                                    }))
+                                  }
+                                  placeholder="YYYY-MM-DD or TBA"
+                                  className="w-full rounded-md border border-zinc-800 bg-[#121216] px-2.5 py-1.5 font-mono text-xs text-zinc-100"
+                                />
+                              </div>
+
+                              <div>
+                                <label className="mb-1 block text-[11px] text-zinc-400">
+                                  Availability Status
+                                </label>
+                                <select
+                                  value={draft.availability}
+                                  onChange={(e) =>
+                                    setEditionDrafts((prev) => ({
+                                      ...prev,
+                                      [ed.id]: {
+                                        ...draft,
+                                        availability: e.target.value as 'available' | 'coming-soon',
+                                      },
+                                    }))
+                                  }
+                                  className="w-full rounded-md border border-zinc-800 bg-[#121216] px-2.5 py-1.5 text-xs text-zinc-100"
+                                >
+                                  <option value="available">Available</option>
+                                  <option value="coming-soon">Coming Soon</option>
+                                </select>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                              <div className="sm:col-span-1">
+                                <label className="mb-1 block text-[11px] text-zinc-400">
+                                  Display File Size
+                                </label>
+                                <input
+                                  type="text"
+                                  value={draft.fileSizeLabel}
+                                  onChange={(e) =>
+                                    setEditionDrafts((prev) => ({
+                                      ...prev,
+                                      [ed.id]: { ...draft, fileSizeLabel: e.target.value },
+                                    }))
+                                  }
+                                  placeholder="e.g. 2.4 GB or TBA"
+                                  className="w-full rounded-md border border-zinc-800 bg-[#121216] px-2.5 py-1.5 font-mono text-xs text-zinc-100"
+                                />
+                              </div>
+
+                              <div className="sm:col-span-3">
+                                <label className="mb-1 block text-[11px] text-zinc-400">
+                                  Release Notes
+                                </label>
+                                <input
+                                  type="text"
+                                  value={draft.releaseNotes}
+                                  onChange={(e) =>
+                                    setEditionDrafts((prev) => ({
+                                      ...prev,
+                                      [ed.id]: { ...draft, releaseNotes: e.target.value },
+                                    }))
+                                  }
+                                  placeholder="Release notes for this build..."
+                                  className="w-full rounded-md border border-zinc-800 bg-[#121216] px-2.5 py-1.5 text-xs text-zinc-100"
+                                />
+                              </div>
+                            </div>
+
+                            {/* Build File Selector, Upload Progress & Actions */}
+                            <div className="space-y-3 border-t border-zinc-800/80 pt-3">
+                              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                                <div className="flex flex-wrap items-center gap-2.5">
+                                  <label className="inline-flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg border border-zinc-700 bg-[#121216] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:border-zinc-500 hover:bg-zinc-900">
+                                    <FileArchive className="h-3.5 w-3.5" />
+                                    <span>
+                                      {ed.hasUploadedBuild ? 'Choose Replacement File' : 'Select Build File'}
+                                    </span>
+                                    <input
+                                      type="file"
+                                      accept={meta.acceptExtensions}
+                                      className="sr-only"
+                                      disabled={isUploading || deletingBuildId === ed.id}
+                                      onChange={(ev) => handleSelectBuildFile(ed.id, ev)}
+                                    />
+                                  </label>
+
+                                  <div className="text-xs text-zinc-400">
+                                    {stagedFile ? (
+                                      <span className="font-mono text-zinc-200">
+                                        Selected: {stagedFile.name} (
+                                        {formatFileSizeBytes(stagedFile.size)})
+                                      </span>
+                                    ) : (
+                                      <span>Accepted: {meta.extLabel}</span>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={isSaving || isUploading || deletingBuildId === ed.id}
+                                    onClick={() => handleSaveBuildMetadata(ed.id)}
+                                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                                  >
+                                    <Save className="h-3.5 w-3.5" />
+                                    {isSaving ? 'Saving...' : 'Save Build Details'}
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={!stagedFile || isUploading || deletingBuildId === ed.id}
+                                    onClick={() => handleUploadBuildToR2(ed.id)}
+                                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-zinc-100 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-white disabled:cursor-not-allowed disabled:opacity-45"
+                                  >
+                                    <Upload className="h-3.5 w-3.5" />
+                                    {isUploading
+                                      ? `Uploading ${progressPct}%`
+                                      : ed.hasUploadedBuild
+                                        ? 'Replace Build in R2'
+                                        : 'Upload Build to R2'}
+                                  </button>
+
+                                  {ed.hasUploadedBuild && (
+                                    confirmDeleteBuildId === ed.id ? (
+                                      <div className="flex items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          disabled={deletingBuildId === ed.id || isUploading}
+                                          onClick={() => handleDeleteBuild(ed.id)}
+                                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-red-800 bg-red-950/70 px-3 py-2 text-xs font-semibold text-red-200 hover:bg-red-900/70 disabled:opacity-50"
+                                        >
+                                          <Trash2 className="h-3.5 w-3.5" />
+                                          {deletingBuildId === ed.id ? 'Deleting...' : 'Confirm Delete'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={deletingBuildId === ed.id}
+                                          onClick={() => setConfirmDeleteBuildId(null)}
+                                          className="inline-flex min-h-[38px] items-center rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-xs text-zinc-300 hover:bg-zinc-800"
+                                        >
+                                          Cancel
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={isUploading || deletingBuildId === ed.id}
+                                        onClick={() => setConfirmDeleteBuildId(ed.id)}
+                                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-red-900/60 bg-zinc-950 px-3 py-2 text-xs font-medium text-red-300 hover:border-red-700 hover:bg-red-950/40 disabled:opacity-50"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                        Delete Build
+                                      </button>
+                                    )
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* Real XHR Upload Progress Bar */}
+                              {isUploading && (
+                                <div className="space-y-1.5">
+                                  <div className="flex items-center justify-between text-[11px] text-zinc-300">
+                                    <span>Uploading binary to private Cloudflare R2 storage...</span>
+                                    <span className="font-mono tabular-nums">{progressPct}%</span>
+                                  </div>
+                                  <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-900">
+                                    <div
+                                      className="h-full bg-zinc-200 transition-all duration-150"
+                                      style={{ width: `${progressPct}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Build-specific Error Display (e.g. R2 Missing Credentials 503) */}
+                              {buildError && (
+                                <div className="rounded-lg border border-red-900/70 bg-red-950/40 px-3.5 py-2.5 text-xs text-red-200">
+                                  {buildError}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      }
+                    )}
+                  </div>
+                </section>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 2: Orders & Customers */}
+      {tab === 'orders' && overview && (
+        <div className="space-y-8">
+          <div className="overflow-hidden rounded-xl border border-zinc-800 bg-[#121216]">
+            <div className="flex items-center gap-2 border-b border-zinc-800 px-5 py-4">
+              <ShoppingBag className="h-4 w-4 text-zinc-400" />
+              <h2 className="font-display text-base font-semibold text-zinc-100">
+                Paystack Orders ({overview.orders.length})
+              </h2>
+            </div>
+            {overview.orders.length === 0 ? (
+              <div className="p-6 text-sm text-zinc-400">No orders placed yet.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-zinc-800 bg-zinc-950 text-zinc-400">
+                    <tr>
+                      <th className="px-4 py-3">Reference</th>
+                      <th className="px-4 py-3">Customer</th>
+                      <th className="px-4 py-3">Game &amp; Edition</th>
+                      <th className="px-4 py-3">Method</th>
+                      <th className="px-4 py-3">Amount</th>
+                      <th className="px-4 py-3">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-800">
+                    {overview.orders.map((o) => (
+                      <tr key={o.id}>
+                        <td className="px-4 py-3 font-mono text-zinc-200">{o.reference}</td>
+                        <td className="px-4 py-3 text-zinc-300">
+                          {o.customerName} ({o.customerEmail})
+                        </td>
+                        <td className="px-4 py-3 text-zinc-300">
+                          {o.gameTitle} · {o.editionLabel}
+                        </td>
+                        <td className="px-4 py-3 text-zinc-400">
+                          {o.channel === 'mpesa' ? `M-Pesa ${o.mpesaPhone || ''}` : 'Card'}
+                        </td>
+                        <td className="px-4 py-3 font-mono text-zinc-200 tabular-nums">
+                          KSh {o.amountKsh.toLocaleString()}
+                        </td>
+                        <td className="px-4 py-3 font-medium text-zinc-200">
+                          {o.status.toUpperCase()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <div className="overflow-hidden rounded-xl border border-zinc-800 bg-[#121216]">
+            <div className="flex items-center gap-2 border-b border-zinc-800 px-5 py-4">
+              <Users className="h-4 w-4 text-zinc-400" />
+              <h2 className="font-display text-base font-semibold text-zinc-100">
+                Registered Customers ({overview.customers.length})
+              </h2>
+            </div>
+            {overview.customers.length === 0 ? (
+              <div className="p-6 text-sm text-zinc-400">No customers registered yet.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-zinc-800 bg-zinc-950 text-zinc-400">
+                    <tr>
+                      <th className="px-4 py-3">Name</th>
+                      <th className="px-4 py-3">Email</th>
+                      <th className="px-4 py-3">Joined</th>
+                      <th className="px-4 py-3">Owned Editions</th>
+                      <th className="px-4 py-3">Verified Spend</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-800">
+                    {overview.customers.map((c) => (
+                      <tr key={c.id}>
+                        <td className="px-4 py-3 font-medium text-zinc-100">{c.fullName}</td>
+                        <td className="px-4 py-3 text-zinc-300">{c.email}</td>
+                        <td className="px-4 py-3 font-mono text-zinc-400 tabular-nums">
+                          {c.createdAt.slice(0, 10)}
+                        </td>
+                        <td className="px-4 py-3 font-mono text-zinc-200 tabular-nums">
+                          {c.ownedCount}
+                        </td>
+                        <td className="px-4 py-3 font-mono text-zinc-200 tabular-nums">
+                          KSh {c.totalSpentKsh.toLocaleString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 3: Announcements */}
+      {tab === 'announcements' && overview && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+          <form
+            onSubmit={handlePublishAnnouncement}
+            className="space-y-4 rounded-xl border border-zinc-800 bg-[#121216] p-6 lg:col-span-5"
+          >
+            <h2 className="font-display text-lg font-semibold text-zinc-100">
+              Publish Announcement
+            </h2>
+            <input
+              type="text"
+              required
+              value={annTitle}
+              onChange={(e) => setAnnTitle(e.target.value)}
+              placeholder="Announcement Headline"
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100"
+            />
+            <select
+              value={annCat}
+              onChange={(e) => setAnnCat(e.target.value as Announcement['category'])}
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100"
+            >
+              <option value="Release">Release</option>
+              <option value="Platform">Platform</option>
+              <option value="Update">Update</option>
+              <option value="Security">Security</option>
+            </select>
+            <textarea
+              rows={4}
+              required
+              value={annBody}
+              onChange={(e) => setAnnBody(e.target.value)}
+              placeholder="Announcement body..."
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100"
+            />
+            <label className="flex items-center gap-2 text-xs text-zinc-300">
+              <input
+                type="checkbox"
+                checked={annPinned}
+                onChange={(e) => setAnnPinned(e.target.checked)}
+                className="rounded border-zinc-700"
+              />
+              Pin announcement at top of storefront
+            </label>
+            <button
+              type="submit"
+              className="min-h-[42px] w-full rounded-lg bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-white"
+            >
+              Publish to Storefront
+            </button>
+          </form>
+
+          <div className="space-y-3 lg:col-span-7">
+            {overview.announcements.map((a) => (
+              <div
+                key={a.id}
+                className="flex items-start justify-between gap-4 rounded-xl border border-zinc-800 bg-[#121216] p-5"
+              >
+                <div>
+                  <div className="text-xs text-zinc-400">
+                    {a.category} · <span className="font-mono">{a.publishedAt}</span>
+                    {a.pinned ? ' · Pinned' : ''}
+                  </div>
+                  <h3 className="mt-1 font-display text-base font-semibold text-zinc-100">
+                    {a.title}
+                  </h3>
+                  <p className="mt-1.5 text-xs text-zinc-400">{a.body}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteAnnouncement(a.id)}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-zinc-500 hover:bg-red-950/50 hover:text-red-300"
+                  aria-label={`Delete announcement ${a.title}`}
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 4: Support Tickets */}
+      {tab === 'tickets' && overview && (
+        <div className="space-y-3">
+          {overview.supportTickets.length === 0 ? (
+            <div className="rounded-xl border border-zinc-800 bg-[#121216] p-8 text-center text-sm text-zinc-400">
+              No customer support tickets submitted yet.
+            </div>
+          ) : (
+            overview.supportTickets.map((t) => (
+              <div
+                key={t.id}
+                className="flex flex-col justify-between gap-4 rounded-xl border border-zinc-800 bg-[#121216] p-5 sm:flex-row sm:items-center"
+              >
+                <div>
+                  <div className="text-xs text-zinc-400">
+                    {t.name} ({t.email}) · {t.gameTitle} ·{' '}
+                    <span className="font-mono">{t.createdAt.slice(0, 10)}</span>
+                  </div>
+                  <h3 className="mt-1 font-display text-base font-semibold text-zinc-100">
+                    {t.subject}
+                  </h3>
+                  <p className="mt-1 text-xs text-zinc-300">{t.message}</p>
+                </div>
+
+                <select
+                  value={t.status}
+                  onChange={(e) =>
+                    handleTicketStatus(t.id, e.target.value as 'open' | 'in-review' | 'resolved')
+                  }
+                  className="min-h-[38px] rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100"
+                >
+                  <option value="open">Open</option>
+                  <option value="in-review">In Review</option>
+                  <option value="resolved">Resolved</option>
+                </select>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

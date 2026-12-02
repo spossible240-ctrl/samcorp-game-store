@@ -1,0 +1,8 @@
+{
+  "name": "SAMCORP GAME STORE",
+  "description": "Premium black and silver digital game marketplace by SAMCORP Interactive featuring APEX HORIZON, Paystack M-Pesa and card checkout architecture, and secure edition downloads.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
