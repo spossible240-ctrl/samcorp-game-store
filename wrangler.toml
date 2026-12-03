@@ -27,7 +27,7 @@ R2_BUCKET_NAME = "samcorp-game-files"
 [[d1_databases]]
 binding = "DB"
 database_name = "samcorp-game-store-db"
-database_id = "PASTE_YOUR_DATABASE_ID_HERE"
+database_id = "241848cc-e42a-4a84-bf51-9b47966f8503"
 
 # Configure secrets via Wrangler CLI or Cloudflare Dashboard (never commit secret values here):
 # npx wrangler secret put PAYSTACK_SECRET_KEY
