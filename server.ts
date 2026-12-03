@@ -33,6 +33,7 @@ import {
   AdminPasscodeError,
   getLocalAdminPasscodeMeta,
   rotateLocalAdminPasscode,
+  verifyCloudflareManagementIntegration,
   verifyEnvPasscode,
 } from './server/adminAuth.ts';
 import type {
@@ -1120,6 +1121,18 @@ async function startServer() {
     }
   });
 
+  // Admin: Read-only Cloudflare Management API verification (never exposes API token)
+  app.get('/api/admin/cloudflare/verify', requireAdmin, async (_req, res) => {
+    try {
+      const report = await verifyCloudflareManagementIntegration();
+      res.status(report.allPassed ? 200 : 502).json(report);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Cloudflare verification failed.',
+      });
+    }
+  });
+
   // Admin Overview
   app.get('/api/admin/overview', requireAdmin, async (_req, res) => {
     const db = readDb();
@@ -1903,6 +1916,31 @@ async function startServer() {
     ticket.status = status;
     writeDb(db);
     res.json({ ticket });
+  });
+
+  // Ensure unmatched /api/* routes and Express errors under /api never fall through to SPA HTML
+  app.all('/api/*', (req, res) => {
+    res.status(404).json({
+      error: `API endpoint not found: ${req.method} ${req.path}`,
+    });
+  });
+
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const status =
+      typeof (err as { status?: unknown })?.status === 'number'
+        ? (err as { status: number }).status
+        : typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+    const message =
+      err instanceof SyntaxError && status === 400
+        ? 'Invalid JSON request payload.'
+        : err instanceof Error && err.message
+          ? err.message
+          : 'Internal API server error.';
+    if (!res.headersSent) {
+      res.status(status).json({ error: message });
+    }
   });
 
   // Vite dev middleware or production static assets

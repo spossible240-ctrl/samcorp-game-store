@@ -132,6 +132,7 @@ async function putCloudflareWorkerSecret(params: {
     method: 'PUT',
     headers: {
       Authorization: `Bearer ${params.apiToken}`,
+      Accept: 'application/json',
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
@@ -141,13 +142,27 @@ async function putCloudflareWorkerSecret(params: {
     }),
   });
 
-  const payload = (await res.json().catch(() => ({}))) as {
+  const rawText = await res.text();
+  let payload: {
     success?: boolean;
     errors?: Array<{ message?: string; code?: number }>;
-  };
+  } = {};
+  let nonJson = false;
+  if (rawText.trim().length > 0) {
+    try {
+      payload = JSON.parse(rawText) as typeof payload;
+    } catch {
+      nonJson = true;
+    }
+  }
 
-  if (!res.ok || !payload.success) {
-    const cfMsg = payload.errors?.[0]?.message || `Cloudflare API returned HTTP ${res.status}`;
+  if (!res.ok || !payload.success || nonJson) {
+    const contentType = res.headers.get('content-type') || 'unknown';
+    const cfMsg =
+      payload.errors?.[0]?.message ||
+      (nonJson
+        ? `Cloudflare API returned non-JSON response (HTTP ${res.status}, ${contentType})`
+        : `Cloudflare API returned HTTP ${res.status}`);
     throw new AdminPasscodeError(
       502,
       `Failed to update Cloudflare Worker secret ADMIN_PASSCODE: ${cfMsg}`
@@ -246,4 +261,226 @@ export async function rotateLocalAdminPasscode(params: {
       ? 'Admin passcode updated in server store and Cloudflare Worker secret ADMIN_PASSCODE.'
       : 'Admin passcode updated securely in server store.',
   };
+}
+
+export interface CloudflareManagementReport {
+  timestamp: string;
+  allPassed: boolean;
+  envVars: {
+    apiTokenPresent: boolean;
+    apiTokenLength: number;
+    accountIdPresent: boolean;
+    accountIdValidHex32: boolean;
+    accountIdMatchesR2AccountId: boolean;
+    workerNamePresent: boolean;
+    workerName: string;
+    workerNameMatchesWranglerToml: boolean;
+    missingVars: string[];
+  };
+  checks: {
+    tokenVerify: { ok: boolean; status?: number; tokenStatus?: string; error?: string };
+    accountAccess: { ok: boolean; status?: number; accountName?: string; error?: string };
+    workerAccess: { ok: boolean; status?: number; error?: string };
+    workerSecretsRead: { ok: boolean; status?: number; adminPasscodePresent?: boolean; error?: string };
+  };
+}
+
+export async function verifyCloudflareManagementIntegration(): Promise<CloudflareManagementReport> {
+  const rawToken = process.env.CLOUDFLARE_API_TOKEN || '';
+  const apiToken = rawToken.trim();
+  const rawAccountId = process.env.CLOUDFLARE_ACCOUNT_ID || '';
+  const cfAccountId = rawAccountId.trim();
+  const r2AccountId = (process.env.R2_ACCOUNT_ID || '').trim();
+  const rawWorkerName = process.env.CLOUDFLARE_WORKER_NAME || '';
+  const workerName = rawWorkerName.trim() || 'samcorp-game-store';
+
+  const missingVars: string[] = [];
+  if (!apiToken) missingVars.push('CLOUDFLARE_API_TOKEN');
+  if (!cfAccountId) missingVars.push('CLOUDFLARE_ACCOUNT_ID');
+  if (!rawWorkerName.trim()) missingVars.push('CLOUDFLARE_WORKER_NAME');
+
+  const effectiveAccountId = cfAccountId || (/^[a-f0-9]{32}$/i.test(r2AccountId) ? r2AccountId : '');
+
+  const report: CloudflareManagementReport = {
+    timestamp: new Date().toISOString(),
+    allPassed: false,
+    envVars: {
+      apiTokenPresent: Boolean(apiToken),
+      apiTokenLength: apiToken.length,
+      accountIdPresent: Boolean(cfAccountId),
+      accountIdValidHex32: /^[a-f0-9]{32}$/i.test(cfAccountId),
+      accountIdMatchesR2AccountId: Boolean(cfAccountId && r2AccountId && cfAccountId === r2AccountId),
+      workerNamePresent: Boolean(rawWorkerName.trim()),
+      workerName,
+      workerNameMatchesWranglerToml: workerName === 'samcorp-game-store',
+      missingVars,
+    },
+    checks: {
+      tokenVerify: { ok: false },
+      accountAccess: { ok: false },
+      workerAccess: { ok: false },
+      workerSecretsRead: { ok: false },
+    },
+  };
+
+  if (!apiToken) {
+    report.checks.tokenVerify = {
+      ok: false,
+      error: 'CLOUDFLARE_API_TOKEN is missing from server environment variables.',
+    };
+    return report;
+  }
+
+  const headers = {
+    Authorization: `Bearer ${apiToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // 1. Verify API Token is active (tries user token endpoint first, then account token endpoint)
+    let verifyRes = await fetch('https://api.cloudflare.com/client/v4/user/tokens/verify', {
+      headers,
+    });
+    let verifyJson = (await verifyRes.json().catch(() => ({}))) as {
+      success?: boolean;
+      result?: { status?: string };
+      errors?: Array<{ message?: string }>;
+    };
+
+    if ((!verifyRes.ok || !verifyJson.success) && effectiveAccountId) {
+      const accVerifyRes = await fetch(
+        `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(effectiveAccountId)}/tokens/verify`,
+        { headers }
+      );
+      const accVerifyJson = (await accVerifyRes.json().catch(() => ({}))) as typeof verifyJson;
+      if (accVerifyRes.ok && accVerifyJson.success) {
+        verifyRes = accVerifyRes;
+        verifyJson = accVerifyJson;
+      }
+    }
+
+    if (!verifyRes.ok || !verifyJson.success) {
+      report.checks.tokenVerify = {
+        ok: false,
+        status: verifyRes.status,
+        error:
+          verifyJson.errors?.[0]?.message ||
+          `Cloudflare token verification failed (HTTP ${verifyRes.status}).`,
+      };
+      return report;
+    }
+
+    report.checks.tokenVerify = {
+      ok: verifyJson.result?.status === 'active' || Boolean(verifyJson.success),
+      status: verifyRes.status,
+      tokenStatus: verifyJson.result?.status || 'active',
+    };
+
+    if (!effectiveAccountId || !/^[a-f0-9]{32}$/i.test(effectiveAccountId)) {
+      report.checks.accountAccess = {
+        ok: false,
+        error: 'CLOUDFLARE_ACCOUNT_ID is missing or not a valid 32-character Cloudflare Account ID.',
+      };
+      return report;
+    }
+
+    // 2. Verify Account access (read-only)
+    const accRes = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(effectiveAccountId)}`,
+      { headers }
+    );
+    const accJson = (await accRes.json().catch(() => ({}))) as {
+      success?: boolean;
+      result?: { name?: string };
+      errors?: Array<{ message?: string }>;
+    };
+    if (!accRes.ok || !accJson.success) {
+      report.checks.accountAccess = {
+        ok: false,
+        status: accRes.status,
+        error:
+          accJson.errors?.[0]?.message ||
+          `Token cannot access Cloudflare Account ID (HTTP ${accRes.status}). Ensure Account Settings: Read or Workers Scripts permissions include this account.`,
+      };
+    } else {
+      report.checks.accountAccess = {
+        ok: true,
+        status: accRes.status,
+        accountName: accJson.result?.name,
+      };
+    }
+
+    // 3. Verify Worker script read access (read-only)
+    const workerRes = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(
+        effectiveAccountId
+      )}/workers/scripts/${encodeURIComponent(workerName)}`,
+      { headers }
+    );
+    if (!workerRes.ok) {
+      const workerErr = (await workerRes.json().catch(() => ({}))) as {
+        errors?: Array<{ message?: string }>;
+      };
+      report.checks.workerAccess = {
+        ok: false,
+        status: workerRes.status,
+        error:
+          workerRes.status === 404
+            ? `Worker "${workerName}" was not found under this Account ID (HTTP 404). Verify CLOUDFLARE_WORKER_NAME and that the Worker has been deployed.`
+            : workerErr.errors?.[0]?.message ||
+              `Cannot access Worker "${workerName}" (HTTP ${workerRes.status}). Ensure Workers Scripts: Edit permission is granted.`,
+      };
+    } else {
+      report.checks.workerAccess = {
+        ok: true,
+        status: workerRes.status,
+      };
+    }
+
+    // 4. Verify Worker Secrets read access (names & types only — Cloudflare never returns secret values)
+    const secretsRes = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(
+        effectiveAccountId
+      )}/workers/scripts/${encodeURIComponent(workerName)}/secrets`,
+      { headers }
+    );
+    const secretsJson = (await secretsRes.json().catch(() => ({}))) as {
+      success?: boolean;
+      result?: Array<{ name?: string; type?: string }>;
+      errors?: Array<{ message?: string }>;
+    };
+    if (!secretsRes.ok || !secretsJson.success) {
+      report.checks.workerSecretsRead = {
+        ok: false,
+        status: secretsRes.status,
+        error:
+          secretsJson.errors?.[0]?.message ||
+          `Cannot read Worker secrets for "${workerName}" (HTTP ${secretsRes.status}). Grant Account -> Workers Scripts: Edit permission to this API token.`,
+      };
+    } else {
+      const hasAdminPasscode = Array.isArray(secretsJson.result)
+        ? secretsJson.result.some((s) => s.name === 'ADMIN_PASSCODE')
+        : false;
+      report.checks.workerSecretsRead = {
+        ok: true,
+        status: secretsRes.status,
+        adminPasscodePresent: hasAdminPasscode,
+      };
+    }
+
+    report.allPassed =
+      report.checks.tokenVerify.ok &&
+      report.checks.workerAccess.ok &&
+      report.checks.workerSecretsRead.ok;
+    return report;
+  } catch (err) {
+    report.checks.tokenVerify = {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Network error while verifying Cloudflare management API.',
+    };
+    return report;
+  }
 }

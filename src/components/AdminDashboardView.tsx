@@ -23,7 +23,13 @@ import {
   X,
   KeyRound,
 } from 'lucide-react';
-import { api, type AdminOverview, type AdminStatus, type R2RoundTripReport } from '../lib/api';
+import {
+  api,
+  type AdminOverview,
+  type AdminStatus,
+  type CloudflareManagementReport,
+  type R2RoundTripReport,
+} from '../lib/api';
 import type { Announcement, EditionKey, GameCategory, GameProduct } from '../types';
 
 const EDITION_BUILD_META: Record<
@@ -204,6 +210,8 @@ export function AdminDashboardView({
     message: string;
     requiresHostSecretSync: boolean;
   } | null>(null);
+  const [cfVerifyLoading, setCfVerifyLoading] = useState(false);
+  const [cfVerifyReport, setCfVerifyReport] = useState<CloudflareManagementReport | null>(null);
 
   // Announcement Form
   const [annTitle, setAnnTitle] = useState('');
@@ -348,6 +356,27 @@ export function AdminDashboardView({
       );
     } finally {
       setPasscodeUpdating(false);
+    }
+  }
+
+  async function handleVerifyCloudflareManagement() {
+    if (!adminToken) return;
+    setCfVerifyLoading(true);
+    setPasscodeError(null);
+    try {
+      const report = await api.verifyCloudflareManagement(adminToken);
+      setCfVerifyReport(report);
+    } catch (err) {
+      const payload = (err as { payload?: CloudflareManagementReport })?.payload;
+      if (payload && payload.envVars && payload.checks) {
+        setCfVerifyReport(payload);
+      } else {
+        setPasscodeError(
+          err instanceof Error ? err.message : 'Unable to verify Cloudflare management API.'
+        );
+      }
+    } finally {
+      setCfVerifyLoading(false);
     }
   }
 
@@ -1137,30 +1166,126 @@ export function AdminDashboardView({
               />
             </div>
 
-            <div className="flex flex-wrap items-center justify-end gap-2 sm:col-span-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 sm:col-span-3">
               <button
                 type="button"
-                onClick={() => {
-                  setChangePasscodeOpen(false);
-                  setCurrentPasscodeInput('');
-                  setNewPasscodeInput('');
-                  setConfirmPasscodeInput('');
-                  setPasscodeError(null);
-                }}
-                className="min-h-[38px] rounded-lg border border-zinc-700 px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+                disabled={cfVerifyLoading}
+                onClick={handleVerifyCloudflareManagement}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
               >
-                Cancel
+                <RefreshCw className={`h-3.5 w-3.5 ${cfVerifyLoading ? 'animate-spin' : ''}`} />
+                {cfVerifyLoading ? 'Checking Cloudflare API...' : 'Verify Cloudflare Management'}
               </button>
-              <button
-                type="submit"
-                disabled={passcodeUpdating}
-                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-zinc-100 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-white disabled:opacity-50"
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-                {passcodeUpdating ? 'Updating Passcode...' : 'Update Admin Passcode'}
-              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChangePasscodeOpen(false);
+                    setCurrentPasscodeInput('');
+                    setNewPasscodeInput('');
+                    setConfirmPasscodeInput('');
+                    setPasscodeError(null);
+                  }}
+                  className="min-h-[38px] rounded-lg border border-zinc-700 px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={passcodeUpdating}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-zinc-100 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-white disabled:opacity-50"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  {passcodeUpdating ? 'Updating Passcode...' : 'Update Admin Passcode'}
+                </button>
+              </div>
             </div>
           </form>
+
+          {cfVerifyReport && (
+            <div
+              className={`space-y-3 rounded-xl border p-4 text-xs ${
+                cfVerifyReport.allPassed
+                  ? 'border-emerald-900/70 bg-emerald-950/25 text-emerald-200'
+                  : 'border-amber-800/70 bg-amber-950/25 text-amber-200'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                <span>
+                  {cfVerifyReport.allPassed
+                    ? `Cloudflare management integration verified for Worker "${cfVerifyReport.envVars.workerName}".`
+                    : `Cloudflare management verification found configuration or permission issues.`}
+                </span>
+                <span className="font-mono text-[11px] opacity-80">
+                  Worker: {cfVerifyReport.envVars.workerName}
+                  {cfVerifyReport.envVars.workerNameMatchesWranglerToml
+                    ? ' (matches wrangler.toml)'
+                    : ' (mismatch vs samcorp-game-store)'}
+                </span>
+              </div>
+
+              {cfVerifyReport.envVars.missingVars.length > 0 && (
+                <div className="rounded-lg border border-red-900/60 bg-red-950/35 px-3 py-2 text-[11px] text-red-200">
+                  Missing server env vars: {cfVerifyReport.envVars.missingVars.join(', ')}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                {[
+                  {
+                    label: '1. API Token Active',
+                    ok: cfVerifyReport.checks.tokenVerify.ok,
+                    detail: cfVerifyReport.checks.tokenVerify.ok
+                      ? `Status: ${cfVerifyReport.checks.tokenVerify.tokenStatus || 'active'}`
+                      : cfVerifyReport.checks.tokenVerify.error,
+                  },
+                  {
+                    label: '2. Account Access',
+                    ok: cfVerifyReport.checks.accountAccess.ok,
+                    detail: cfVerifyReport.checks.accountAccess.ok
+                      ? cfVerifyReport.checks.accountAccess.accountName || 'Account reachable'
+                      : cfVerifyReport.checks.accountAccess.error,
+                  },
+                  {
+                    label: '3. Worker Script Access',
+                    ok: cfVerifyReport.checks.workerAccess.ok,
+                    detail: cfVerifyReport.checks.workerAccess.ok
+                      ? `"${cfVerifyReport.envVars.workerName}" reachable`
+                      : cfVerifyReport.checks.workerAccess.error,
+                  },
+                  {
+                    label: '4. Worker Secrets Scope',
+                    ok: cfVerifyReport.checks.workerSecretsRead.ok,
+                    detail: cfVerifyReport.checks.workerSecretsRead.ok
+                      ? `ADMIN_PASSCODE present: ${cfVerifyReport.checks.workerSecretsRead.adminPasscodePresent ? 'Yes' : 'No'}`
+                      : cfVerifyReport.checks.workerSecretsRead.error,
+                  },
+                ].map((item) => (
+                  <div
+                    key={item.label}
+                    className={`rounded-lg border px-3 py-2 ${
+                      item.ok
+                        ? 'border-emerald-800/60 bg-zinc-950/60 text-emerald-200'
+                        : 'border-red-900/60 bg-zinc-950/60 text-red-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between font-medium">
+                      <span>{item.label}</span>
+                      <span className="font-mono text-[10px] uppercase">
+                        {item.ok ? 'PASS' : 'FAIL'}
+                      </span>
+                    </div>
+                    {item.detail && (
+                      <p className="mt-1 break-words font-mono text-[10px] opacity-90">
+                        {item.detail}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
       )}
 

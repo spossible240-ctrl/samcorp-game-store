@@ -47,6 +47,33 @@ export interface ChangeAdminPasscodeResult {
   message: string;
 }
 
+export interface CloudflareManagementReport {
+  timestamp: string;
+  allPassed: boolean;
+  envVars: {
+    apiTokenPresent: boolean;
+    apiTokenLength: number;
+    accountIdPresent: boolean;
+    accountIdValidHex32: boolean;
+    accountIdMatchesR2AccountId: boolean;
+    workerNamePresent: boolean;
+    workerName: string;
+    workerNameMatchesWranglerToml: boolean;
+    missingVars: string[];
+  };
+  checks: {
+    tokenVerify: { ok: boolean; status?: number; tokenStatus?: string; error?: string };
+    accountAccess: { ok: boolean; status?: number; accountName?: string; error?: string };
+    workerAccess: { ok: boolean; status?: number; error?: string };
+    workerSecretsRead: {
+      ok: boolean;
+      status?: number;
+      adminPasscodePresent?: boolean;
+      error?: string;
+    };
+  };
+}
+
 export interface R2ConfigStatus {
   provider: 'cloudflare-r2';
   connected: boolean;
@@ -114,6 +141,9 @@ async function apiRequest<T>(
   token?: string | null
 ): Promise<T> {
   const headers = new Headers(options.headers);
+  if (!headers.has('Accept')) {
+    headers.set('Accept', 'application/json');
+  }
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
@@ -126,17 +156,57 @@ async function apiRequest<T>(
     headers,
   });
 
+  const contentType = res.headers.get('content-type') || '';
   const rawText = await res.text();
   let data: Record<string, unknown> = {};
+  let parseFailed = false;
+
   if (rawText.trim().length > 0) {
     try {
-      data = JSON.parse(rawText) as Record<string, unknown>;
-    } catch {
-      if (res.ok) {
-        throw new Error('Server returned an unexpected non-JSON response.');
+      const parsed = JSON.parse(rawText) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        data = parsed as Record<string, unknown>;
+      } else {
+        parseFailed = true;
       }
-      data = {};
+    } catch {
+      parseFailed = true;
     }
+  } else if (res.ok && res.status !== 204) {
+    parseFailed = true;
+  }
+
+  if (parseFailed) {
+    const looksLikeHtml =
+      contentType.toLowerCase().includes('text/html') ||
+      /<(?:!doctype|html|head|body)\b/i.test(rawText.slice(0, 512));
+
+    let diagnosticMessage: string;
+    if (res.redirected) {
+      let targetPath = res.url;
+      try {
+        targetPath = new URL(res.url).pathname;
+      } catch {
+        // Keep raw URL fallback
+      }
+      diagnosticMessage = `API request ${path} was redirected (HTTP ${res.status} -> ${targetPath}) and returned ${contentType || 'non-JSON'} instead of JSON. Ensure your hosting proxy or Worker routes /api/* directly to the backend.`;
+    } else if (looksLikeHtml) {
+      diagnosticMessage = `API endpoint ${path} returned HTML (HTTP ${res.status}, ${contentType || 'text/html'}) instead of JSON. The static SPA fallback served index.html rather than the backend API or Cloudflare Worker (ensure wrangler >= 4.20.0 with run_worker_first = ["/api/*"] is deployed).`;
+    } else if (rawText.trim().length === 0) {
+      diagnosticMessage = `Server returned an empty response for ${path} (HTTP ${res.status}) instead of JSON.`;
+    } else {
+      diagnosticMessage = `Server returned an unexpected non-JSON response for ${path} (HTTP ${res.status}, Content-Type: ${contentType || 'unknown'}).`;
+    }
+
+    const err = new Error(diagnosticMessage) as Error & {
+      status?: number;
+      contentType?: string;
+      redirected?: boolean;
+    };
+    err.status = res.status;
+    err.contentType = contentType;
+    err.redirected = res.redirected;
+    throw err;
   }
 
   if (!res.ok) {
@@ -300,6 +370,9 @@ export const api = {
       },
       adminToken
     ),
+
+  verifyCloudflareManagement: (adminToken: string) =>
+    apiRequest<CloudflareManagementReport>('/api/admin/cloudflare/verify', {}, adminToken),
 
   getAdminOverview: (adminToken: string) =>
     apiRequest<AdminOverview>('/api/admin/overview', {}, adminToken),
