@@ -35,3 +35,9 @@ R2_BUCKET_NAME = "samcorp-game-files"
 # npx wrangler secret put PAYSTACK_SECRET_KEY
 # npx wrangler secret put SESSION_SECRET
 # npx wrangler secret put ADMIN_PASSCODE
+#
+# Optional: enable in-app Admin Passcode rotation for Cloudflare Worker secrets
+# (requires an API token with Account -> Workers Scripts: Edit):
+# npx wrangler secret put CLOUDFLARE_API_TOKEN
+# npx wrangler secret put CLOUDFLARE_ACCOUNT_ID
+

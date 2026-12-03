@@ -97,6 +97,9 @@ export interface WorkerEnv {
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
   R2_BUCKET_NAME?: string;
+  CLOUDFLARE_API_TOKEN?: string;
+  CLOUDFLARE_ACCOUNT_ID?: string;
+  CLOUDFLARE_WORKER_NAME?: string;
 }
 
 interface SessionClaims {
@@ -2164,9 +2167,13 @@ export default {
         return buildDemoManifestResponse(game, edition);
       }
 
-      // 16. Admin Auth Status, Claim & Login
+      // 16. Admin Auth Status, Claim, Login & Passcode Rotation
       if (pathname === '/api/admin/status' && method === 'GET') {
         const envConfigured = Boolean(env.ADMIN_PASSCODE?.trim());
+        const cfApiToken = env.CLOUDFLARE_API_TOKEN?.trim() || '';
+        const cfAccountRaw =
+          env.CLOUDFLARE_ACCOUNT_ID?.trim() || env.R2_ACCOUNT_ID?.trim() || '';
+        const cfApiReady = Boolean(cfApiToken && /^[a-f0-9]{32}$/i.test(cfAccountRaw));
         let claimed = false;
         if (env.DB) {
           await ensureD1Ready(env.DB);
@@ -2174,10 +2181,20 @@ export default {
           claimed = Boolean(row);
         }
         const admin = await authenticateAdmin(request, env);
+        const passcodeSource = cfApiReady
+          ? 'cloudflare-secret-api'
+          : envConfigured
+            ? 'host-env'
+            : claimed
+              ? 'database'
+              : 'unconfigured';
+        const canRotatePasscode = cfApiReady || (!envConfigured && claimed);
         return Response.json({
           envPasscodeConfigured: envConfigured,
           claimed,
           authenticated: Boolean(admin),
+          canRotatePasscode,
+          passcodeSource,
         });
       }
 
@@ -2248,6 +2265,138 @@ export default {
 
         const token = await signAuthToken(env, { sub: 'admin', role: 'admin' });
         return Response.json({ token });
+      }
+
+      if (pathname === '/api/admin/passcode' && method === 'POST') {
+        const admin = await authenticateAdmin(request, env);
+        if (!admin) return jsonError('Admin privileges required.', 403);
+
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const currentPasscode = String(body.currentPasscode || '');
+        const newPasscode = String(body.newPasscode || '');
+
+        if (!currentPasscode) {
+          return jsonError('Current admin passcode is required.', 400);
+        }
+        if (newPasscode.length < 8 || newPasscode.length > 128) {
+          return jsonError('New admin passcode must be between 8 and 128 characters.', 400);
+        }
+        if (/[\r\n\0]/.test(newPasscode)) {
+          return jsonError(
+            'Admin passcode cannot contain line breaks or control characters.',
+            400
+          );
+        }
+        if (currentPasscode === newPasscode) {
+          return jsonError(
+            'New admin passcode must be different from your current passcode.',
+            400
+          );
+        }
+
+        const envPasscode = env.ADMIN_PASSCODE?.trim();
+        let d1ClaimedRow: { id: string; password_hash: string } | null = null;
+        if (env.DB) {
+          await ensureD1Ready(env.DB);
+          d1ClaimedRow = await env.DB.prepare(
+            'SELECT id, password_hash FROM admin_config LIMIT 1'
+          ).first<{ id: string; password_hash: string }>();
+        }
+
+        if (envPasscode) {
+          if (!(await verifyEnvPasscode(currentPasscode, envPasscode))) {
+            return jsonError('Current admin passcode is incorrect.', 401);
+          }
+        } else if (d1ClaimedRow) {
+          if (!(await verifyPassword(currentPasscode, d1ClaimedRow.password_hash))) {
+            return jsonError('Current admin passcode is incorrect.', 401);
+          }
+        } else {
+          return jsonError('No admin passcode is configured yet.', 409);
+        }
+
+        const cfApiToken = env.CLOUDFLARE_API_TOKEN?.trim() || '';
+        const cfAccountRaw =
+          env.CLOUDFLARE_ACCOUNT_ID?.trim() || env.R2_ACCOUNT_ID?.trim() || '';
+        const cfAccountId = /^[a-f0-9]{32}$/i.test(cfAccountRaw) ? cfAccountRaw : '';
+        const cfWorkerName = env.CLOUDFLARE_WORKER_NAME?.trim() || 'samcorp-game-store';
+
+        if (cfApiToken && cfAccountId) {
+          const cfRes = await fetch(
+            `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(
+              cfAccountId
+            )}/workers/scripts/${encodeURIComponent(cfWorkerName)}/secrets`,
+            {
+              method: 'PUT',
+              headers: {
+                Authorization: `Bearer ${cfApiToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                name: 'ADMIN_PASSCODE',
+                text: newPasscode,
+                type: 'secret_text',
+              }),
+            }
+          );
+          const cfPayload = (await cfRes.json().catch(() => ({}))) as {
+            success?: boolean;
+            errors?: Array<{ message?: string }>;
+          };
+          if (!cfRes.ok || !cfPayload.success) {
+            return jsonError(
+              `Cloudflare Worker secret update failed: ${
+                cfPayload.errors?.[0]?.message || `HTTP ${cfRes.status}`
+              }`,
+              502
+            );
+          }
+
+          if (env.DB && d1ClaimedRow) {
+            await env.DB.prepare(
+              'UPDATE admin_config SET password_hash = ?, claimed_at = ? WHERE id = ?'
+            )
+              .bind(await hashPassword(newPasscode), new Date().toISOString(), d1ClaimedRow.id)
+              .run();
+          }
+
+          const token = await signAuthToken(env, { sub: 'admin', role: 'admin' });
+          return Response.json({
+            ok: true,
+            token,
+            storageTarget: 'cloudflare-worker-secret',
+            persistent: true,
+            requiresHostSecretSync: false,
+            cloudflareSecretUpdated: true,
+            message: `Cloudflare Worker secret ADMIN_PASSCODE rotated for "${cfWorkerName}". Use the new passcode on your next sign in.`,
+          });
+        }
+
+        if (!envPasscode && env.DB) {
+          const passwordHash = await hashPassword(newPasscode);
+          const now = new Date().toISOString();
+          await env.DB.prepare(
+            'INSERT INTO admin_config (id, password_hash, claimed_at) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET password_hash = excluded.password_hash, claimed_at = excluded.claimed_at'
+          )
+            .bind('primary', passwordHash, now)
+            .run();
+
+          const token = await signAuthToken(env, { sub: 'admin', role: 'admin' });
+          return Response.json({
+            ok: true,
+            token,
+            storageTarget: 'd1-database',
+            persistent: true,
+            requiresHostSecretSync: false,
+            cloudflareSecretUpdated: false,
+            message: 'Admin passcode rotated securely in Cloudflare D1.',
+          });
+        }
+
+        return jsonError(
+          'ADMIN_PASSCODE is configured as a static Cloudflare Worker secret. To rotate it from this console, add CLOUDFLARE_API_TOKEN (Workers Scripts: Edit) and CLOUDFLARE_ACCOUNT_ID as Worker secrets — or run `npx wrangler secret put ADMIN_PASSCODE` / update it in Cloudflare Dashboard -> Settings -> Variables and Secrets.',
+          501
+        );
       }
 
       // 17. Admin Overview

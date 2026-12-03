@@ -23,6 +23,28 @@ export interface AdminStatus {
   envPasscodeConfigured: boolean;
   claimed: boolean;
   authenticated: boolean;
+  canRotatePasscode?: boolean;
+  passcodeSource?:
+    | 'cloudflare-secret-api'
+    | 'dotenv'
+    | 'host-env'
+    | 'database'
+    | 'unconfigured';
+}
+
+export interface ChangeAdminPasscodeResult {
+  ok: boolean;
+  token: string;
+  storageTarget:
+    | 'cloudflare-worker-secret'
+    | 'dotenv'
+    | 'memory-only'
+    | 'database'
+    | 'd1-database';
+  persistent: boolean;
+  requiresHostSecretSync: boolean;
+  cloudflareSecretUpdated?: boolean;
+  message: string;
 }
 
 export interface R2ConfigStatus {
@@ -265,6 +287,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ passcode }),
     }),
+
+  changeAdminPasscode: (
+    adminToken: string,
+    payload: { currentPasscode: string; newPasscode: string }
+  ) =>
+    apiRequest<ChangeAdminPasscodeResult>(
+      '/api/admin/passcode',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      adminToken
+    ),
 
   getAdminOverview: (adminToken: string) =>
     apiRequest<AdminOverview>('/api/admin/overview', {}, adminToken),

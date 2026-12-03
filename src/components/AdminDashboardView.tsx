@@ -21,6 +21,7 @@ import {
   CheckCircle2,
   AlertTriangle,
   X,
+  KeyRound,
 } from 'lucide-react';
 import { api, type AdminOverview, type AdminStatus, type R2RoundTripReport } from '../lib/api';
 import type { Announcement, EditionKey, GameCategory, GameProduct } from '../types';
@@ -192,6 +193,18 @@ export function AdminDashboardView({
   const [updateNoteVersion, setUpdateNoteVersion] = useState('');
   const [updateNoteSummary, setUpdateNoteSummary] = useState('');
 
+  // Change Passcode Panel
+  const [changePasscodeOpen, setChangePasscodeOpen] = useState(false);
+  const [currentPasscodeInput, setCurrentPasscodeInput] = useState('');
+  const [newPasscodeInput, setNewPasscodeInput] = useState('');
+  const [confirmPasscodeInput, setConfirmPasscodeInput] = useState('');
+  const [passcodeUpdating, setPasscodeUpdating] = useState(false);
+  const [passcodeError, setPasscodeError] = useState<string | null>(null);
+  const [passcodeNotice, setPasscodeNotice] = useState<{
+    message: string;
+    requiresHostSecretSync: boolean;
+  } | null>(null);
+
   // Announcement Form
   const [annTitle, setAnnTitle] = useState('');
   const [annCat, setAnnCat] = useState<Announcement['category']>('Release');
@@ -289,6 +302,52 @@ export function AdminDashboardView({
       setAuthError(err instanceof Error ? err.message : 'Admin authentication failed.');
     } finally {
       setAuthLoading(false);
+    }
+  }
+
+  async function handleChangePasscode(e: FormEvent) {
+    e.preventDefault();
+    if (!adminToken) return;
+    setPasscodeError(null);
+    setPasscodeNotice(null);
+
+    if (newPasscodeInput.length < 8) {
+      setPasscodeError('New admin passcode must be at least 8 characters long.');
+      return;
+    }
+    if (newPasscodeInput !== confirmPasscodeInput) {
+      setPasscodeError('New passcode and confirmation do not match.');
+      return;
+    }
+    if (currentPasscodeInput === newPasscodeInput) {
+      setPasscodeError('New admin passcode must differ from your current passcode.');
+      return;
+    }
+
+    setPasscodeUpdating(true);
+    try {
+      const res = await api.changeAdminPasscode(adminToken, {
+        currentPasscode: currentPasscodeInput,
+        newPasscode: newPasscodeInput,
+      });
+      if (res.token) {
+        onAdminAuthenticated(res.token);
+      }
+      setCurrentPasscodeInput('');
+      setNewPasscodeInput('');
+      setConfirmPasscodeInput('');
+      setPasscodeNotice({
+        message: res.message,
+        requiresHostSecretSync: Boolean(res.requiresHostSecretSync),
+      });
+      const latestStatus = await api.getAdminStatus(res.token || adminToken).catch(() => null);
+      if (latestStatus) setStatus(latestStatus);
+    } catch (err) {
+      setPasscodeError(
+        err instanceof Error ? err.message : 'Unable to change admin passcode.'
+      );
+    } finally {
+      setPasscodeUpdating(false);
     }
   }
 
@@ -944,14 +1003,166 @@ export function AdminDashboardView({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onAdminLogout}
-          className="min-h-[40px] self-start rounded-lg border border-zinc-700 px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 sm:self-auto"
-        >
-          Lock Admin Session
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => {
+              setChangePasscodeOpen((prev) => !prev);
+              setPasscodeError(null);
+            }}
+            className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-800"
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            {changePasscodeOpen ? 'Close Passcode Settings' : 'Change Passcode'}
+          </button>
+
+          <button
+            type="button"
+            onClick={onAdminLogout}
+            className="min-h-[40px] rounded-lg border border-zinc-700 px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+          >
+            Lock Admin Session
+          </button>
+        </div>
       </div>
+
+      {changePasscodeOpen && (
+        <section
+          aria-label="Change Admin Passcode"
+          className="space-y-4 rounded-xl border border-zinc-800 bg-[#121216] p-5 sm:p-6"
+        >
+          <div className="flex flex-col gap-2 border-b border-zinc-800 pb-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h2 className="font-display text-base font-semibold text-zinc-100">
+                Change Admin Passcode
+              </h2>
+              <p className="mt-0.5 text-xs text-zinc-400">
+                Verify your current passcode to rotate admin authentication credentials cleanly.
+              </p>
+            </div>
+            <span className="inline-flex items-center gap-1.5 self-start rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-mono text-[11px] text-zinc-300">
+              Source:{' '}
+              {status?.passcodeSource === 'cloudflare-secret-api'
+                ? 'Cloudflare Secret API'
+                : status?.passcodeSource === 'dotenv'
+                  ? 'Local .env'
+                  : status?.passcodeSource === 'host-env'
+                    ? 'Host Secret (ADMIN_PASSCODE)'
+                    : status?.passcodeSource === 'database'
+                      ? 'Stored Credential Hash'
+                      : 'Server Verified'}
+            </span>
+          </div>
+
+          {passcodeError && (
+            <div className="rounded-lg border border-red-900/70 bg-red-950/40 px-3.5 py-2.5 text-xs text-red-200">
+              {passcodeError}
+            </div>
+          )}
+
+          {passcodeNotice && (
+            <div
+              className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                passcodeNotice.requiresHostSecretSync
+                  ? 'border-amber-800/70 bg-amber-950/30 text-amber-200'
+                  : 'border-emerald-900/70 bg-emerald-950/30 text-emerald-200'
+              }`}
+            >
+              {passcodeNotice.message}
+            </div>
+          )}
+
+          <form
+            onSubmit={handleChangePasscode}
+            className="grid grid-cols-1 gap-4 sm:grid-cols-3"
+          >
+            <div>
+              <label
+                htmlFor="admin-current-passcode"
+                className="mb-1.5 block text-xs font-medium text-zinc-300"
+              >
+                Current Passcode
+              </label>
+              <input
+                id="admin-current-passcode"
+                type="password"
+                required
+                autoComplete="current-password"
+                value={currentPasscodeInput}
+                onChange={(e) => setCurrentPasscodeInput(e.target.value)}
+                placeholder="••••••••••••"
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 focus:border-zinc-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="admin-new-passcode"
+                className="mb-1.5 block text-xs font-medium text-zinc-300"
+              >
+                New Passcode (min 8 chars)
+              </label>
+              <input
+                id="admin-new-passcode"
+                type="password"
+                required
+                minLength={8}
+                maxLength={128}
+                autoComplete="new-password"
+                value={newPasscodeInput}
+                onChange={(e) => setNewPasscodeInput(e.target.value)}
+                placeholder="••••••••••••"
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 focus:border-zinc-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="admin-confirm-passcode"
+                className="mb-1.5 block text-xs font-medium text-zinc-300"
+              >
+                Confirm New Passcode
+              </label>
+              <input
+                id="admin-confirm-passcode"
+                type="password"
+                required
+                minLength={8}
+                maxLength={128}
+                autoComplete="new-password"
+                value={confirmPasscodeInput}
+                onChange={(e) => setConfirmPasscodeInput(e.target.value)}
+                placeholder="••••••••••••"
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 focus:border-zinc-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 sm:col-span-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setChangePasscodeOpen(false);
+                  setCurrentPasscodeInput('');
+                  setNewPasscodeInput('');
+                  setConfirmPasscodeInput('');
+                  setPasscodeError(null);
+                }}
+                className="min-h-[38px] rounded-lg border border-zinc-700 px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={passcodeUpdating}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-zinc-100 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-white disabled:opacity-50"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                {passcodeUpdating ? 'Updating Passcode...' : 'Update Admin Passcode'}
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
 
       {/* Navigation Tabs */}
       <div className="flex flex-wrap gap-1.5 rounded-lg border border-zinc-800 bg-[#121216] p-1">

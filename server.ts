@@ -29,6 +29,12 @@ import {
   uploadR2MultipartPart,
 } from './server/r2.ts';
 import type { R2MultipartPart } from './server/r2.ts';
+import {
+  AdminPasscodeError,
+  getLocalAdminPasscodeMeta,
+  rotateLocalAdminPasscode,
+  verifyEnvPasscode,
+} from './server/adminAuth.ts';
 import type {
   AdminCustomerSummary,
   Announcement,
@@ -229,12 +235,6 @@ function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFuncti
   }
   req.auth = claims;
   next();
-}
-
-function verifyEnvPasscode(candidate: string, configured: string): boolean {
-  const a = crypto.createHash('sha256').update(candidate).digest();
-  const b = crypto.createHash('sha256').update(configured).digest();
-  return crypto.timingSafeEqual(a, b);
 }
 
 async function startServer() {
@@ -1025,10 +1025,13 @@ async function startServer() {
     const envConfigured = Boolean(process.env.ADMIN_PASSCODE?.trim());
     const token = extractBearerToken(req);
     const claims = token ? verifyAuthToken(token) : null;
+    const meta = getLocalAdminPasscodeMeta();
     res.json({
       envPasscodeConfigured: envConfigured,
       claimed: Boolean(db.adminCredential),
       authenticated: Boolean(claims && claims.role === 'admin'),
+      canRotatePasscode: meta.canRotatePasscode,
+      passcodeSource: meta.passcodeSource,
     });
   });
 
@@ -1095,6 +1098,26 @@ async function startServer() {
 
     const token = signAuthToken({ sub: 'admin', role: 'admin' });
     res.json({ token });
+  });
+
+  // Admin: Rotate Passcode Securely (requires active admin session + current passcode verification)
+  app.post('/api/admin/passcode', requireAdmin, async (req, res) => {
+    const currentPasscode = String(req.body?.currentPasscode || '');
+    const newPasscode = String(req.body?.newPasscode || '');
+
+    try {
+      const result = await rotateLocalAdminPasscode({ currentPasscode, newPasscode });
+      const token = signAuthToken({ sub: 'admin', role: 'admin' });
+      res.json({ ...result, token });
+    } catch (err) {
+      if (err instanceof AdminPasscodeError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to rotate admin passcode.',
+      });
+    }
   });
 
   // Admin Overview
