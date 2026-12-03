@@ -58,31 +58,32 @@ Large game installers (`.zip`, `.exe`, `.msi`, `.apk`, `.aab`) must **never** be
    ```
 4. The server verifies `x-paystack-signature` (HMAC-SHA512), confirms `currency === 'KES'` and exact KSh amount, marks the order `paid`, and unlocks the customer's library entitlement.
 
-## Cloudflare Pages & Workers Deployment
+## Cloudflare Workers Deployment (Static Assets + R2 + Optional D1)
 
-This repository includes `/schema.sql`, `/wrangler.toml`, and `/workers/api.ts` for deploying to Cloudflare:
+This repository is configured in `/wrangler.toml` for **Cloudflare Workers with Static Assets**:
+- `./dist` (built by `npm run build`) serves the React frontend (`env.ASSETS` with SPA fallback).
+- `/api/*` requests run first on `/workers/api.ts` (`run_worker_first = ["/api/*"]`).
+- `[[r2_buckets]]` is bound to `BUILDS_BUCKET` for your existing private bucket `samcorp-game-files`.
 
-1. **Create D1 Database & Apply Schema**:
-   ```bash
-   npx wrangler d1 create samcorp-game-store-db
-   npx wrangler d1 execute samcorp-game-store-db --file=./schema.sql
-   ```
-2. **Create Private R2 Bucket for Game Builds**:
-   ```bash
-   npx wrangler r2 bucket create samcorp-builds-private
-   ```
-3. **Configure Worker Secrets**:
+Before deploying or updating in Cloudflare:
+
+1. **Configure Worker Secrets** (Dashboard **Settings -> Variables and Secrets** or Wrangler CLI):
    ```bash
    npx wrangler secret put PAYSTACK_SECRET_KEY
    npx wrangler secret put SESSION_SECRET
    npx wrangler secret put ADMIN_PASSCODE
    ```
-4. **Build & Deploy Frontend to Cloudflare Pages**:
+2. **Optional — Create & Bind D1 Database** (for persisting customer accounts, orders, library, and admin catalog changes):
+   ```bash
+   npx wrangler d1 create samcorp-game-store-db
+   npx wrangler d1 execute samcorp-game-store-db --remote --file=./schema.sql
+   ```
+   Then uncomment `[[d1_databases]]` in `wrangler.toml` and insert your generated `database_id`.
+3. **Build & Deploy Unified Worker + Assets**:
+   In Cloudflare Workers Builds, set the **Build command** to `npm run build` and the **Deploy command** to `npx wrangler deploy`:
    ```bash
    npm run build
-   npx wrangler pages deploy dist
-   ```
-5. **Deploy Edge Worker API**:
-   ```bash
    npx wrangler deploy
    ```
+
+
