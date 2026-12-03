@@ -24,12 +24,10 @@ bucket_name = "samcorp-game-files"
 APP_NAME = "SAMCORP GAME STORE"
 R2_BUCKET_NAME = "samcorp-game-files"
 
-# Optional Cloudflare D1 database binding (leave commented until you create a D1 database
-# and insert your real database_id from `npx wrangler d1 create samcorp-game-store-db`):
-# [[d1_databases]]
-# binding = "DB"
-# database_name = "samcorp-game-store-db"
-# database_id = ""
+[[d1_databases]]
+binding = "DB"
+database_name = "samcorp-game-store-db"
+database_id = "PASTE_YOUR_DATABASE_ID_HERE"
 
 # Configure secrets via Wrangler CLI or Cloudflare Dashboard (never commit secret values here):
 # npx wrangler secret put PAYSTACK_SECRET_KEY
@@ -40,4 +38,3 @@ R2_BUCKET_NAME = "samcorp-game-files"
 # (requires an API token with Account -> Workers Scripts: Edit):
 # npx wrangler secret put CLOUDFLARE_API_TOKEN
 # npx wrangler secret put CLOUDFLARE_ACCOUNT_ID
-
