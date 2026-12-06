@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { Menu, X, CheckCircle2, AlertCircle } from 'lucide-react';
 import { api, type PortalData } from './lib/api';
 import type {
@@ -12,6 +13,8 @@ import type {
   SupportTicket,
 } from './types';
 import { StorefrontView } from './components/StorefrontView';
+import { AppStoreView } from './components/AppStoreView';
+import { StoreSwitcher, type StoreMode } from './components/StoreSwitcher';
 import { ProductDetailView } from './components/ProductDetailView';
 import { LibraryView } from './components/LibraryView';
 import { SupportView } from './components/SupportView';
@@ -20,7 +23,73 @@ import { CustomerAuthModal } from './components/CustomerAuthModal';
 import { CheckoutModal } from './components/CheckoutModal';
 import { CompanyPages, type CompanyPageSlug } from './components/CompanyPages';
 
-type ActiveRoute = 'store' | 'product' | 'library' | 'support' | 'admin' | CompanyPageSlug;
+type ActiveRoute = 'store' | 'apps' | 'product' | 'library' | 'support' | 'admin' | CompanyPageSlug;
+
+const STORE_STORAGE_KEY = 'samcorp.activeStore';
+
+function readExplicitStoreFromLocation(): StoreMode | null {
+  if (typeof window === 'undefined') return null;
+  const path = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+  if (path === '/apps' || path === '/app-store') return 'apps';
+  if (path === '/games' || path === '/game-store') return 'games';
+  const param = new URLSearchParams(window.location.search).get('store')?.toLowerCase();
+  if (param === 'apps' || param === 'app-store') return 'apps';
+  if (param === 'games' || param === 'game-store') return 'games';
+  return null;
+}
+
+function readSavedStorePreference(): StoreMode {
+  const explicit = readExplicitStoreFromLocation();
+  if (explicit) return explicit;
+  if (typeof window !== 'undefined') {
+    try {
+      const stored = window.localStorage.getItem(STORE_STORAGE_KEY);
+      if (stored === 'apps' || stored === 'games') return stored;
+    } catch {
+      // Ignore storage access restrictions
+    }
+  }
+  return 'games';
+}
+
+function readInitialRoute(initialStore: StoreMode): ActiveRoute {
+  if (typeof window === 'undefined') return initialStore === 'apps' ? 'apps' : 'store';
+  const path = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+  if (path === '/apps' || path === '/app-store') return 'apps';
+  if (path === '/games' || path === '/game-store') return 'store';
+  if (path === '/library') return 'library';
+  if (path === '/support') return 'support';
+  if (path === '/admin') return 'admin';
+  if (path === '/about') return 'about';
+  if (path === '/contact') return 'contact';
+  if (path === '/privacy') return 'privacy';
+  if (path === '/terms') return 'terms';
+  if (path === '/refunds') return 'refunds';
+  return initialStore === 'apps' ? 'apps' : 'store';
+}
+
+function getPathForRoute(next: ActiveRoute): string {
+  switch (next) {
+    case 'store':
+      return '/';
+    case 'apps':
+      return '/apps';
+    case 'library':
+      return '/library';
+    case 'support':
+      return '/support';
+    case 'admin':
+      return '/admin';
+    case 'about':
+    case 'contact':
+    case 'privacy':
+    case 'terms':
+    case 'refunds':
+      return `/${next}`;
+    case 'product':
+      return '/';
+  }
+}
 
 const EMPTY_PORTAL: PortalData = {
   library: [],
@@ -33,8 +102,12 @@ const EMPTY_PORTAL: PortalData = {
 const COMPANY_PAGES = new Set<string>(['about', 'contact', 'privacy', 'terms', 'refunds']);
 
 export default function App() {
-  const [route, setRoute] = useState<ActiveRoute>('store');
+  const [activeStore, setActiveStore] = useState<StoreMode>(() => readSavedStorePreference());
+  const [route, setRoute] = useState<ActiveRoute>(() =>
+    readInitialRoute(readSavedStorePreference())
+  );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const prefersReducedMotion = useReducedMotion();
 
   const [games, setGames] = useState<GameProduct[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
@@ -70,6 +143,26 @@ export default function App() {
     const timer = setTimeout(() => setToast(null), 5000);
     return () => clearTimeout(timer);
   }, [toast]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORE_STORAGE_KEY, activeStore);
+    } catch {
+      // Ignore storage write errors
+    }
+    document.title = activeStore === 'apps' ? 'SAMCORP APP STORE' : 'SAMCORP GAME STORE';
+  }, [activeStore]);
+
+  useEffect(() => {
+    function handlePopState() {
+      const nextStore = readSavedStorePreference();
+      setActiveStore(nextStore);
+      setRoute(readInitialRoute(nextStore));
+      setMobileMenuOpen(false);
+    }
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   const loadPublicData = useCallback(async () => {
     setCatalogLoading(true);
@@ -235,44 +328,67 @@ export default function App() {
   function navigateTo(next: ActiveRoute, game?: GameProduct) {
     if (game) {
       setSelectedGameId(game.id);
+      setActiveStore('games');
+    } else if (next === 'apps') {
+      setActiveStore('apps');
+    } else if (next === 'store') {
+      setActiveStore('games');
     }
     setRoute(next);
     setMobileMenuOpen(false);
+    if (typeof window !== 'undefined' && next !== 'product') {
+      const targetPath = getPathForRoute(next);
+      const currentSearch = window.location.search;
+      const cleanedParams = new URLSearchParams(currentSearch);
+      cleanedParams.delete('store');
+      const nextSearch = cleanedParams.toString();
+      const nextUrl = nextSearch ? `${targetPath}?${nextSearch}` : targetPath;
+      if (window.location.pathname + window.location.search !== nextUrl) {
+        window.history.pushState({ route: next }, '', nextUrl);
+      }
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
+  function handleSelectStore(store: StoreMode) {
+    setActiveStore(store);
+    try {
+      window.localStorage.setItem(STORE_STORAGE_KEY, store);
+    } catch {
+      // Ignore storage write errors
+    }
+    navigateTo(store === 'apps' ? 'apps' : 'store');
+  }
+
+  const activeStoreRoute: ActiveRoute = activeStore === 'apps' ? 'apps' : 'store';
+
   return (
     <div className="flex min-h-screen flex-col bg-[#09090b] text-zinc-100">
-      {/* Strict 3-Zone Top Bar Contract */}
+      {/* Strict 3-Zone Top Bar Contract with Store Switcher */}
       <header className="sticky top-0 z-40 border-b border-white/[0.08] bg-[#09090b]/92 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-6 px-4 sm:px-6">
-          {/* Zone 1: Single-line Brand Wordmark */}
-          <button
-            type="button"
-            onClick={() => navigateTo('store')}
-            className="font-display text-base font-bold tracking-[0.08em] text-white whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-zinc-300 sm:text-lg"
-          >
-            SAMCORP GAME STORE
-          </button>
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:gap-6 sm:px-6">
+          {/* Zone 1: Clickable Brand Store Switcher */}
+          <StoreSwitcher activeStore={activeStore} onSelectStore={handleSelectStore} />
 
           {/* Zone 2: Clean Single-Line Nav Links */}
           <nav className="hidden items-center gap-6 md:flex" aria-label="Primary navigation">
             {(
               [
-                { id: 'store', label: 'Store' },
-                { id: 'library', label: 'Library' },
-                { id: 'support', label: 'Support' },
-                { id: 'about', label: 'About' },
-                { id: 'admin', label: 'Admin' },
+                { id: activeStoreRoute, key: 'storefront', label: 'Store' },
+                { id: 'library', key: 'library', label: 'Library' },
+                { id: 'support', key: 'support', label: 'Support' },
+                { id: 'about', key: 'about', label: 'About' },
+                { id: 'admin', key: 'admin', label: 'Admin' },
               ] as const
             ).map((item) => {
               const isActive =
-                route === item.id ||
-                (route === 'product' && item.id === 'store') ||
-                (COMPANY_PAGES.has(route) && item.id === 'about');
+                (item.key === 'storefront' &&
+                  (route === 'store' || route === 'apps' || route === 'product')) ||
+                (item.key !== 'storefront' && route === item.id) ||
+                (COMPANY_PAGES.has(route) && item.key === 'about');
               return (
                 <button
-                  key={item.id}
+                  key={item.key}
                   type="button"
                   onClick={() => navigateTo(item.id)}
                   className={`text-sm font-medium transition-colors whitespace-nowrap shrink-0 underline-offset-8 hover:text-white ${
@@ -328,7 +444,8 @@ export default function App() {
             <nav className="flex flex-col gap-1" aria-label="Mobile navigation">
               {(
                 [
-                  { id: 'store', label: 'Storefront' },
+                  { id: 'store', label: 'Game Store' },
+                  { id: 'apps', label: 'App Store' },
                   { id: 'library', label: 'My Library & Updates' },
                   { id: 'support', label: 'Customer Support' },
                   { id: 'about', label: 'About SAMCORP Interactive' },
@@ -372,95 +489,115 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Route Content */}
+      {/* Main Route Content with Smooth Fade + Slide Transitions */}
       <main className="flex-1">
-        {route === 'store' && (
-          <StorefrontView
-            games={games}
-            announcements={announcements}
-            loading={catalogLoading}
-            error={catalogError}
-            paymentCapabilities={paymentCapabilities}
-            wishlistedGameIds={new Set(portal.wishlist.map((w) => w.gameId))}
-            onRetryLoad={loadPublicData}
-            onSelectGame={(game) => navigateTo('product', game)}
-            onDownloadFreeDemo={handleDownloadFreeDemoByKey}
-            onToggleWishlist={handleToggleWishlist}
-            onOpenLibrary={() => navigateTo('library')}
-            onNavigateCompany={(slug) => navigateTo(slug)}
-            downloadingKey={downloadingKey}
-          />
-        )}
+        <AnimatePresence mode="wait" initial={false}>
+          <motion.div
+            key={route === 'product' ? `product:${selectedGame?.id || ''}` : route}
+            initial={prefersReducedMotion ? { opacity: 1 } : { opacity: 0, y: 8 }}
+            animate={prefersReducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
+            exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
+            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+          >
+            {route === 'store' && (
+              <StorefrontView
+                games={games}
+                announcements={announcements}
+                loading={catalogLoading}
+                error={catalogError}
+                paymentCapabilities={paymentCapabilities}
+                wishlistedGameIds={new Set(portal.wishlist.map((w) => w.gameId))}
+                onRetryLoad={loadPublicData}
+                onSelectGame={(game) => navigateTo('product', game)}
+                onDownloadFreeDemo={handleDownloadFreeDemoByKey}
+                onToggleWishlist={handleToggleWishlist}
+                onOpenLibrary={() => navigateTo('library')}
+                onNavigateCompany={(slug) => navigateTo(slug)}
+                downloadingKey={downloadingKey}
+              />
+            )}
 
-        {route === 'product' && selectedGame && (
-          <ProductDetailView
-            game={selectedGame}
-            library={portal.library}
-            paymentCapabilities={paymentCapabilities}
-            isWishlisted={portal.wishlist.some((w) => w.gameId === selectedGame.id)}
-            downloadingKey={downloadingKey}
-            onBack={() => navigateTo('store')}
-            onDownloadEdition={handleDownloadEdition}
-            onBuyEdition={(game, edition) => setCheckoutTarget({ game, edition })}
-            onToggleWishlist={handleToggleWishlist}
-          />
-        )}
+            {route === 'apps' && (
+              <AppStoreView
+                paymentCapabilities={paymentCapabilities}
+                onSwitchToGameStore={() => handleSelectStore('games')}
+                onOpenLibrary={() => navigateTo('library')}
+                onOpenSupport={() => navigateTo('support')}
+                onNavigateCompany={(slug) => navigateTo(slug)}
+              />
+            )}
 
-        {route === 'library' && (
-          <LibraryView
-            customerToken={customerToken}
-            customerName={customer?.fullName || null}
-            games={games}
-            portal={portal}
-            loading={portalLoading}
-            downloadingKey={downloadingKey}
-            onOpenAuth={() => setAuthModalOpen(true)}
-            onBrowseStore={() => navigateTo('store')}
-            onDownloadEdition={handleDownloadEdition}
-            onSyncVersion={handleSyncVersion}
-            onVerifyOrder={handleVerifyOrder}
-            onSelectGame={(game) => navigateTo('product', game)}
-            onRemoveFromWishlist={handleRemoveFromWishlist}
-          />
-        )}
+            {route === 'product' && selectedGame && (
+              <ProductDetailView
+                game={selectedGame}
+                library={portal.library}
+                paymentCapabilities={paymentCapabilities}
+                isWishlisted={portal.wishlist.some((w) => w.gameId === selectedGame.id)}
+                downloadingKey={downloadingKey}
+                onBack={() => navigateTo('store')}
+                onDownloadEdition={handleDownloadEdition}
+                onBuyEdition={(game, edition) => setCheckoutTarget({ game, edition })}
+                onToggleWishlist={handleToggleWishlist}
+              />
+            )}
 
-        {route === 'support' && (
-          <SupportView
-            games={games}
-            customer={customer}
-            customerToken={customerToken}
-            tickets={portal.supportTickets}
-            supportEmail={supportEmail}
-            paymentCapabilities={paymentCapabilities}
-            onOpenRefundPolicy={() => navigateTo('refunds')}
-            onTicketCreated={(ticket: SupportTicket) =>
-              setPortal((prev) => ({
-                ...prev,
-                supportTickets: [ticket, ...prev.supportTickets],
-              }))
-            }
-          />
-        )}
+            {route === 'library' && (
+              <LibraryView
+                customerToken={customerToken}
+                customerName={customer?.fullName || null}
+                games={games}
+                portal={portal}
+                loading={portalLoading}
+                downloadingKey={downloadingKey}
+                onOpenAuth={() => setAuthModalOpen(true)}
+                onBrowseStore={() => navigateTo(activeStoreRoute)}
+                onDownloadEdition={handleDownloadEdition}
+                onSyncVersion={handleSyncVersion}
+                onVerifyOrder={handleVerifyOrder}
+                onSelectGame={(game) => navigateTo('product', game)}
+                onRemoveFromWishlist={handleRemoveFromWishlist}
+              />
+            )}
 
-        {COMPANY_PAGES.has(route) && (
-          <CompanyPages
-            page={route as CompanyPageSlug}
-            supportEmail={supportEmail}
-            paymentCapabilities={paymentCapabilities}
-            onNavigatePage={(p) => navigateTo(p)}
-            onNavigateSupport={() => navigateTo('support')}
-            onNavigateStore={() => navigateTo('store')}
-          />
-        )}
+            {route === 'support' && (
+              <SupportView
+                games={games}
+                customer={customer}
+                customerToken={customerToken}
+                tickets={portal.supportTickets}
+                supportEmail={supportEmail}
+                paymentCapabilities={paymentCapabilities}
+                onOpenRefundPolicy={() => navigateTo('refunds')}
+                onTicketCreated={(ticket: SupportTicket) =>
+                  setPortal((prev) => ({
+                    ...prev,
+                    supportTickets: [ticket, ...prev.supportTickets],
+                  }))
+                }
+              />
+            )}
 
-        {route === 'admin' && (
-          <AdminDashboardView
-            adminToken={adminToken}
-            onAdminAuthenticated={(token) => setAdminToken(token)}
-            onAdminLogout={() => setAdminToken(null)}
-            onCatalogMutated={loadPublicData}
-          />
-        )}
+            {COMPANY_PAGES.has(route) && (
+              <CompanyPages
+                page={route as CompanyPageSlug}
+                supportEmail={supportEmail}
+                paymentCapabilities={paymentCapabilities}
+                onNavigatePage={(p) => navigateTo(p)}
+                onNavigateSupport={() => navigateTo('support')}
+                onNavigateStore={() => navigateTo(activeStoreRoute)}
+              />
+            )}
+
+            {route === 'admin' && (
+              <AdminDashboardView
+                adminToken={adminToken}
+                onAdminAuthenticated={(token) => setAdminToken(token)}
+                onAdminLogout={() => setAdminToken(null)}
+                onCatalogMutated={loadPublicData}
+              />
+            )}
+          </motion.div>
+        </AnimatePresence>
       </main>
 
       {/* International Multi-Column Architectural Footer */}
@@ -469,7 +606,7 @@ export default function App() {
           <div className="grid grid-cols-1 gap-8 md:grid-cols-12">
             <div className="space-y-2 md:col-span-5">
               <div className="font-display text-sm font-bold tracking-[0.08em] text-white">
-                SAMCORP GAME STORE
+                {activeStore === 'apps' ? 'SAMCORP APP STORE' : 'SAMCORP GAME STORE'}
               </div>
               <p className="max-w-sm text-xs leading-relaxed text-zinc-400">
                 Official international digital storefront of SAMCORP Interactive. Transparent USD
@@ -489,10 +626,13 @@ export default function App() {
             </div>
 
             <div className="space-y-2.5 text-xs md:col-span-2">
-              <div className="font-semibold text-zinc-200">Storefront</div>
+              <div className="font-semibold text-zinc-200">Storefronts</div>
               <div className="flex flex-col items-start gap-2 text-zinc-400">
-                <button type="button" onClick={() => navigateTo('store')} className="hover:text-white">
-                  Browse Catalog
+                <button type="button" onClick={() => handleSelectStore('games')} className="hover:text-white">
+                  Game Store
+                </button>
+                <button type="button" onClick={() => handleSelectStore('apps')} className="hover:text-white">
+                  App Store
                 </button>
                 <button type="button" onClick={() => navigateTo('library')} className="hover:text-white">
                   My Library
