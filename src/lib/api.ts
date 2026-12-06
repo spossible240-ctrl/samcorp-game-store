@@ -7,6 +7,8 @@ import type {
   GameProduct,
   LibraryItem,
   OrderRecord,
+  PaymentCapabilitiesResponse,
+  PaymentChannel,
   SupportTicket,
   WishlistItem,
 } from '../types';
@@ -94,9 +96,34 @@ export interface AdminOverview {
 export interface HealthStatus {
   ok: boolean;
   store: string;
+  company?: string;
+  merchantCountry?: string;
+  supportEmail?: string | null;
   paystackConfigured: boolean;
+  paystackMode?: 'test' | 'live' | 'unconfigured';
+  paypalConfigured?: boolean;
+  paypalMode?: 'sandbox' | 'live' | 'unconfigured';
   r2Configured?: boolean;
   mode: string;
+}
+
+export function formatOrderMethodLabel(
+  order: Pick<OrderRecord, 'channel' | 'mpesaPhone' | 'settlementCurrency' | 'settlementAmount'>
+): string {
+  switch (order.channel) {
+    case 'mpesa':
+      return order.mpesaPhone ? `Mobile Money (${order.mpesaPhone})` : 'Mobile Money';
+    case 'card':
+      return 'Visa / Mastercard';
+    case 'paypal':
+      return order.settlementCurrency === 'USD' && order.settlementAmount
+        ? `PayPal ($${order.settlementAmount} USD)`
+        : 'PayPal Checkout';
+    case 'google_pay':
+      return 'Google Pay';
+    case 'apple_pay':
+      return 'Apple Pay';
+  }
 }
 
 export interface R2VerifyResult {
@@ -223,6 +250,9 @@ async function apiRequest<T>(
 export const api = {
   getHealth: () => apiRequest<HealthStatus>('/api/health'),
 
+  getPaymentCapabilities: () =>
+    apiRequest<PaymentCapabilitiesResponse>('/api/payments/capabilities'),
+
   getCatalog: () => apiRequest<{ games: GameProduct[] }>('/api/catalog'),
 
   getAnnouncements: () => apiRequest<{ announcements: Announcement[] }>('/api/announcements'),
@@ -299,12 +329,14 @@ export const api = {
     payload: {
       gameId: string;
       editionId: EditionKey;
-      channel: 'mpesa' | 'card';
+      channel: Exclude<PaymentChannel, 'paypal'>;
       mpesaPhone?: string;
+      idempotencyKey?: string;
     }
   ) =>
     apiRequest<{
       configured: boolean;
+      reused?: boolean;
       authorizationUrl?: string;
       reference: string;
       order: OrderRecord;
@@ -312,6 +344,9 @@ export const api = {
       '/api/payments/paystack/initialize',
       {
         method: 'POST',
+        headers: payload.idempotencyKey
+          ? { 'Idempotency-Key': payload.idempotencyKey }
+          : undefined,
         body: JSON.stringify(payload),
       },
       token
@@ -320,6 +355,52 @@ export const api = {
   verifyPaystack: (token: string, reference: string) =>
     apiRequest<{ verified: boolean; order: OrderRecord }>(
       `/api/payments/paystack/verify/${encodeURIComponent(reference)}`,
+      {},
+      token
+    ),
+
+  initializePayPal: (
+    token: string,
+    payload: {
+      gameId: string;
+      editionId: EditionKey;
+      idempotencyKey?: string;
+    }
+  ) =>
+    apiRequest<{
+      configured: boolean;
+      reused?: boolean;
+      reference: string;
+      paypalOrderId: string;
+      approvalUrl: string;
+      settlementCurrency: 'USD';
+      settlementAmount: string;
+      order: OrderRecord;
+    }>(
+      '/api/payments/paypal/initialize',
+      {
+        method: 'POST',
+        headers: payload.idempotencyKey
+          ? { 'Idempotency-Key': payload.idempotencyKey }
+          : undefined,
+        body: JSON.stringify(payload),
+      },
+      token
+    ),
+
+  capturePayPal: (token: string, reference: string) =>
+    apiRequest<{ verified: boolean; order: OrderRecord }>(
+      '/api/payments/paypal/capture',
+      {
+        method: 'POST',
+        body: JSON.stringify({ reference }),
+      },
+      token
+    ),
+
+  verifyPayPal: (token: string, reference: string) =>
+    apiRequest<{ verified: boolean; order: OrderRecord }>(
+      `/api/payments/paypal/verify/${encodeURIComponent(reference)}`,
       {},
       token
     ),

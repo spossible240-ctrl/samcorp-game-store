@@ -92,7 +92,40 @@ export interface CustomerUser {
   createdAt: string;
 }
 
+export type PaymentChannel = 'mpesa' | 'card' | 'paypal' | 'google_pay' | 'apple_pay';
+
+export type PaymentProcessor = 'paystack' | 'paypal';
+
 export type OrderStatus = 'pending' | 'paid' | 'failed' | 'unconfigured';
+
+export interface PaymentMethodCapability {
+  id: PaymentChannel;
+  label: string;
+  subtitle: string;
+  processor: PaymentProcessor;
+  enabled: boolean;
+  mode: 'test' | 'live' | 'unconfigured';
+  requiresMerchantApproval: boolean;
+  supportedCurrencies: string[];
+  chargeCurrency: string;
+  feeSummary: string;
+  browserRequirement: 'any' | 'payment-request-https' | 'apple-pay';
+  reason: string;
+  missingEnvVars: string[];
+}
+
+export interface PaymentCapabilitiesResponse {
+  merchantCountry: 'KE';
+  storeCurrency: 'KES';
+  paypalKesPerUsd: number;
+  paystackConfigured: boolean;
+  paystackMode: 'test' | 'live' | 'unconfigured';
+  paypalConfigured: boolean;
+  paypalMode: 'sandbox' | 'live' | 'unconfigured';
+  methods: PaymentMethodCapability[];
+  missingEnvVars: string[];
+  applePayDomains: string[];
+}
 
 export interface OrderRecord {
   id: string;
@@ -106,7 +139,14 @@ export interface OrderRecord {
   editionLabel: string;
   amountKsh: number;
   currency: 'KES';
-  channel: 'mpesa' | 'card';
+  channel: PaymentChannel;
+  processor?: PaymentProcessor;
+  processorOrderId?: string;
+  processorTransactionId?: string;
+  settlementCurrency?: 'KES' | 'USD';
+  settlementAmount?: string;
+  authorizationUrl?: string;
+  idempotencyKey?: string;
   mpesaPhone?: string;
   status: OrderStatus;
   paystackStatusText: string;

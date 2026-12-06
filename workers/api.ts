@@ -10,6 +10,18 @@
  */
 
 import { SEED_ANNOUNCEMENTS, SEED_GAMES } from '../server/seedData.ts';
+import {
+  convertKshToUsdString,
+  createPayPalOrder,
+  getPayPalAccessToken,
+  getPayPalConfig,
+  getPaystackInitializeChannels,
+  getPaystackKeyMode,
+  inspectPaymentCapabilities,
+  isPaystackChannel,
+  verifyAndCapturePayPalOrder,
+  verifyPayPalWebhookSignature,
+} from '../server/payments.ts';
 import type {
   AdminCustomerSummary,
   Announcement,
@@ -22,6 +34,8 @@ import type {
   LibraryItem,
   OrderRecord,
   OrderStatus,
+  PaymentChannel,
+  PaymentProcessor,
   SupportTicket,
   WishlistItem,
 } from '../src/types.ts';
@@ -89,6 +103,15 @@ export interface WorkerEnv {
   DB?: D1DatabaseBinding;
   BUILDS_BUCKET?: R2BucketBinding;
   PAYSTACK_SECRET_KEY?: string;
+  PAYSTACK_MPESA_ENABLED?: string;
+  PAYSTACK_CARD_ENABLED?: string;
+  PAYSTACK_GOOGLE_PAY_ENABLED?: string;
+  PAYSTACK_APPLE_PAY_ENABLED?: string;
+  PAYPAL_CLIENT_ID?: string;
+  PAYPAL_CLIENT_SECRET?: string;
+  PAYPAL_MODE?: string;
+  PAYPAL_WEBHOOK_ID?: string;
+  PAYPAL_KES_PER_USD?: string;
   SESSION_SECRET?: string;
   ADMIN_PASSCODE?: string;
   APP_URL?: string;
@@ -100,6 +123,7 @@ export interface WorkerEnv {
   CLOUDFLARE_API_TOKEN?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
   CLOUDFLARE_WORKER_NAME?: string;
+  SUPPORT_EMAIL?: string;
 }
 
 interface SessionClaims {
@@ -493,7 +517,14 @@ const D1_SCHEMA_STATEMENTS = [
     edition_label TEXT NOT NULL,
     amount_ksh INTEGER NOT NULL,
     currency TEXT NOT NULL DEFAULT 'KES',
-    channel TEXT NOT NULL CHECK (channel IN ('mpesa', 'card')),
+    channel TEXT NOT NULL CHECK (channel IN ('mpesa', 'card', 'paypal', 'google_pay', 'apple_pay')),
+    processor TEXT NOT NULL DEFAULT 'paystack',
+    processor_order_id TEXT UNIQUE,
+    processor_transaction_id TEXT UNIQUE,
+    settlement_currency TEXT NOT NULL DEFAULT 'KES',
+    settlement_amount TEXT,
+    authorization_url TEXT,
+    idempotency_key TEXT UNIQUE,
     mpesa_phone TEXT,
     status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'failed', 'unconfigured')),
     paystack_status_text TEXT NOT NULL,
@@ -660,11 +691,89 @@ async function upsertGameInD1(db: D1DatabaseBinding, game: GameProduct): Promise
   }
 }
 
+async function migrateOrdersTableIfNeeded(db: D1DatabaseBinding): Promise<void> {
+  const existing = await db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'orders'")
+    .first<{ sql: string | null }>();
+  const ddl = existing?.sql || '';
+  if (
+    ddl &&
+    ddl.includes("'paypal'") &&
+    ddl.includes('processor_transaction_id') &&
+    ddl.includes('idempotency_key')
+  ) {
+    return;
+  }
+  if (!ddl) return;
+
+  await db.prepare('DROP TABLE IF EXISTS orders_v2').run();
+  await db
+    .prepare(
+      `CREATE TABLE orders_v2 (
+        id TEXT PRIMARY KEY,
+        reference TEXT NOT NULL UNIQUE,
+        user_id TEXT NOT NULL,
+        customer_email TEXT NOT NULL,
+        customer_name TEXT NOT NULL,
+        game_id TEXT NOT NULL,
+        game_title TEXT NOT NULL,
+        edition_id TEXT NOT NULL,
+        edition_label TEXT NOT NULL,
+        amount_ksh INTEGER NOT NULL,
+        currency TEXT NOT NULL DEFAULT 'KES',
+        channel TEXT NOT NULL CHECK (channel IN ('mpesa', 'card', 'paypal', 'google_pay', 'apple_pay')),
+        processor TEXT NOT NULL DEFAULT 'paystack',
+        processor_order_id TEXT UNIQUE,
+        processor_transaction_id TEXT UNIQUE,
+        settlement_currency TEXT NOT NULL DEFAULT 'KES',
+        settlement_amount TEXT,
+        authorization_url TEXT,
+        idempotency_key TEXT UNIQUE,
+        mpesa_phone TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'failed', 'unconfigured')),
+        paystack_status_text TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        paid_at TEXT
+      )`
+    )
+    .run();
+
+  await db
+    .prepare(
+      `INSERT INTO orders_v2 (
+        id, reference, user_id, customer_email, customer_name, game_id, game_title,
+        edition_id, edition_label, amount_ksh, currency, channel, processor,
+        settlement_currency, settlement_amount, mpesa_phone, status, paystack_status_text,
+        created_at, paid_at
+      )
+      SELECT
+        id, reference, user_id, customer_email, customer_name, game_id, game_title,
+        edition_id, edition_label, amount_ksh, currency, channel, 'paystack',
+        'KES', CAST(amount_ksh AS TEXT), mpesa_phone, status, paystack_status_text,
+        created_at, paid_at
+      FROM orders`
+    )
+    .run();
+
+  await db.prepare('DROP TABLE orders').run();
+  await db.prepare('ALTER TABLE orders_v2 RENAME TO orders').run();
+}
+
 async function ensureD1Ready(db: D1DatabaseBinding): Promise<void> {
   if (d1Bootstrapped) return;
   for (const stmt of D1_SCHEMA_STATEMENTS) {
     await db.prepare(stmt).run();
   }
+  await migrateOrdersTableIfNeeded(db);
+  await db
+    .prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_processor_order_id ON orders(processor_order_id)')
+    .run();
+  await db
+    .prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_processor_tx_id ON orders(processor_transaction_id)')
+    .run();
+  await db
+    .prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idempotency_key ON orders(idempotency_key)')
+    .run();
   const countRow = await db.prepare('SELECT COUNT(*) AS cnt FROM games').first<{ cnt: number }>();
   if (!countRow || Number(countRow.cnt) === 0) {
     for (const game of SEED_GAMES) {
@@ -1195,7 +1304,7 @@ function buildDemoManifestResponse(game: GameProduct, edition: GameEdition): Res
     `Edition:     ${edition.label} (${edition.platform} / ${edition.tier})`,
     `Version:     ${edition.version}`,
     `Size Target: ${edition.fileSizeLabel}`,
-    `Price Tier:  ${edition.priceKsh === 0 ? 'FREE DEMO' : `KSh ${edition.priceKsh}`}`,
+    `Price Tier:  ${edition.priceKsh === 0 ? 'FREE DEMO' : `$${(edition.priceKsh / 129).toFixed(2)} USD`}`,
     `Checksum:    ${edition.checksumSha256 || 'Pending real build upload'}`,
     `Issued At:   ${new Date().toISOString()}`,
     '',
@@ -1243,18 +1352,37 @@ export default {
     try {
       // 1. Health Check
       if (pathname === '/api/health' && method === 'GET') {
-        const paystackConfigured = Boolean(env.PAYSTACK_SECRET_KEY?.trim());
+        const paystackSecret = env.PAYSTACK_SECRET_KEY?.trim() || '';
+        const paystackConfigured = Boolean(paystackSecret);
+        const paystackMode = getPaystackKeyMode(paystackSecret);
+        const paypalCfg = getPayPalConfig(env);
         const r2Status = getEdgeR2Status(env);
+        const supportEmail = env.SUPPORT_EMAIL?.trim() || null;
         return Response.json({
           ok: true,
           store: 'SAMCORP GAME STORE',
+          company: 'SAMCORP Interactive',
+          merchantCountry: 'KE',
+          supportEmail,
           runtime: 'cloudflare-worker',
           paystackConfigured,
+          paystackMode,
+          paypalConfigured: paypalCfg.mode !== 'unconfigured',
+          paypalMode: paypalCfg.mode,
           r2Configured: r2Status.connected,
           databaseBound: Boolean(env.DB),
           r2Bound: Boolean(env.BUILDS_BUCKET),
-          mode: paystackConfigured ? 'paystack-live-or-test-key-set' : 'demonstration-unconfigured',
+          mode: paystackConfigured ? `paystack-${paystackMode}` : 'demonstration-unconfigured',
         });
+      }
+
+      // 1b. Live server-verified payment capabilities (merchant approvals, currencies, fees, missing env vars)
+      if (pathname === '/api/payments/capabilities' && method === 'GET') {
+        const capabilities = await inspectPaymentCapabilities(
+          env,
+          request.headers.get('host') || url.host
+        );
+        return Response.json(capabilities);
       }
 
       // 2. Public Catalog
@@ -1670,7 +1798,7 @@ export default {
         return Response.json({ ticket }, { status: 201 });
       }
 
-      // 11. Paystack Payment Initialization
+      // 11. Paystack Payment Initialization (M-Pesa, Cards, Google Pay, Apple Pay)
       if (pathname === '/api/payments/paystack/initialize' && method === 'POST') {
         if (!env.DB) return requireD1Response();
         await ensureD1Ready(env.DB);
@@ -1680,8 +1808,16 @@ export default {
         const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
         const gameId = String(body.gameId || '');
         const editionId = String(body.editionId || '') as EditionKey;
-        const channel: OrderRecord['channel'] = body.channel === 'mpesa' ? 'mpesa' : 'card';
+        const rawChannel = String(body.channel || 'card').trim();
+        if (!isPaystackChannel(rawChannel)) {
+          return jsonError('Unsupported Paystack payment channel.', 400);
+        }
+        const channel = rawChannel;
         const rawPhone = String(body.mpesaPhone || '').trim();
+        const idempotencyKey =
+          (request.headers.get('idempotency-key') || String(body.idempotencyKey || ''))
+            .trim()
+            .slice(0, 128) || undefined;
 
         const user = await env.DB.prepare('SELECT id, full_name, email FROM users WHERE id = ?')
           .bind(auth.sub)
@@ -1703,15 +1839,72 @@ export default {
         )
           .bind(user.id, game.id, edition.id)
           .first<{ id: string }>();
-        if (owned) {
+        const paidOrderRow = await env.DB.prepare(
+          "SELECT id, paid_at FROM orders WHERE user_id = ? AND game_id = ? AND edition_id = ? AND status = 'paid' LIMIT 1"
+        )
+          .bind(user.id, game.id, edition.id)
+          .first<{ id: string; paid_at: string | null }>();
+        if (owned || paidOrderRow) {
+          if (paidOrderRow && !owned) {
+            await env.DB.prepare(
+              'INSERT OR IGNORE INTO library_entitlements (id, user_id, game_id, edition_id, order_id, granted_at, installed_version) VALUES (?, ?, ?, ?, ?, ?, ?)'
+            )
+              .bind(
+                crypto.randomUUID(),
+                user.id,
+                game.id,
+                edition.id,
+                paidOrderRow.id,
+                paidOrderRow.paid_at || new Date().toISOString(),
+                edition.version || '1.0.0'
+              )
+              .run();
+          }
           return jsonError('You already own this edition in your Library.', 409);
         }
 
         if (channel === 'mpesa' && !/^(?:\+?254|0)[17]\d{8}$/.test(rawPhone.replace(/\s+/g, ''))) {
           return jsonError(
-            'Enter a valid Kenyan Safaricom/Airtel M-Pesa phone number (e.g. 0712345678 or 254712345678).',
+            'Enter a valid mobile money phone number in international format.',
             400
           );
+        }
+
+        if (idempotencyKey) {
+          const byKeyRow = await env.DB.prepare(
+            "SELECT * FROM orders WHERE user_id = ? AND idempotency_key = ? AND status = 'pending' AND authorization_url IS NOT NULL LIMIT 1"
+          )
+            .bind(user.id, idempotencyKey)
+            .first<Record<string, unknown>>();
+          if (byKeyRow) {
+            const existingOrder = mapOrderRow(byKeyRow);
+            return Response.json({
+              configured: true,
+              reused: true,
+              authorizationUrl: existingOrder.authorizationUrl,
+              reference: existingOrder.reference,
+              order: existingOrder,
+            });
+          }
+        }
+
+        const cutoffIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+        const recentRow = await env.DB.prepare(
+          "SELECT * FROM orders WHERE user_id = ? AND game_id = ? AND edition_id = ? AND channel = ? AND status = 'pending' AND authorization_url IS NOT NULL AND created_at >= ? ORDER BY created_at DESC LIMIT 1"
+        )
+          .bind(user.id, game.id, edition.id, channel, cutoffIso)
+          .first<Record<string, unknown>>();
+        if (recentRow) {
+          const recentOrder = mapOrderRow(recentRow);
+          if (channel !== 'mpesa' || recentOrder.mpesaPhone === rawPhone) {
+            return Response.json({
+              configured: true,
+              reused: true,
+              authorizationUrl: recentOrder.authorizationUrl,
+              reference: recentOrder.reference,
+              order: recentOrder,
+            });
+          }
         }
 
         const randBytes = new Uint8Array(4);
@@ -1733,6 +1926,10 @@ export default {
             amountKsh: edition.priceKsh,
             currency: 'KES',
             channel,
+            processor: 'paystack',
+            settlementCurrency: 'KES',
+            settlementAmount: String(edition.priceKsh),
+            idempotencyKey,
             mpesaPhone: channel === 'mpesa' ? rawPhone : undefined,
             status: 'unconfigured',
             paystackStatusText:
@@ -1752,12 +1949,30 @@ export default {
           );
         }
 
+        const capabilities = await inspectPaymentCapabilities(
+          env,
+          request.headers.get('host') || url.host
+        );
+        const methodCap = capabilities.methods.find((m) => m.id === channel);
+        if (!methodCap || !methodCap.enabled) {
+          return Response.json(
+            {
+              configured: capabilities.paystackConfigured,
+              error:
+                methodCap?.reason ||
+                `${channel} is not enabled or approved on the Paystack merchant account yet.`,
+            },
+            { status: 403 }
+          );
+        }
+
         const appUrl = (env.APP_URL || url.origin).replace(/\/$/, '');
         try {
           const paystackRes = await fetch('https://api.paystack.co/transaction/initialize', {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${secretKey}`,
+              Accept: 'application/json',
               'Content-Type': 'application/json',
             },
             body: JSON.stringify({
@@ -1765,13 +1980,14 @@ export default {
               amount: edition.priceKsh * 100,
               currency: 'KES',
               reference,
-              channels: channel === 'mpesa' ? ['mobile_money'] : ['card'],
+              channels: getPaystackInitializeChannels(channel),
               callback_url: `${appUrl}/?verify_ref=${encodeURIComponent(reference)}`,
               metadata: {
                 customerName: user.full_name,
                 userId: user.id,
                 gameId: game.id,
                 editionId: edition.id,
+                requestedChannel: channel,
                 mpesaPhone: channel === 'mpesa' ? rawPhone : undefined,
               },
             }),
@@ -1805,9 +2021,14 @@ export default {
             amountKsh: edition.priceKsh,
             currency: 'KES',
             channel,
+            processor: 'paystack',
+            settlementCurrency: 'KES',
+            settlementAmount: String(edition.priceKsh),
+            authorizationUrl: paystackData.data.authorization_url,
+            idempotencyKey,
             mpesaPhone: channel === 'mpesa' ? rawPhone : undefined,
             status: 'pending',
-            paystackStatusText: 'Initialized via Paystack API — awaiting confirmation',
+            paystackStatusText: `Initialized via Paystack (${capabilities.paystackMode} mode) — awaiting confirmation`,
             createdAt: new Date().toISOString(),
             paidAt: null,
           };
@@ -1860,12 +2081,20 @@ export default {
         try {
           const verifyRes = await fetch(
             `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
-            { headers: { Authorization: `Bearer ${secretKey}` } }
+            { headers: { Authorization: `Bearer ${secretKey}`, Accept: 'application/json' } }
           );
           const payload = (await verifyRes.json()) as {
             status?: boolean;
             message?: string;
-            data?: { status?: string; amount?: number; currency?: string; gateway_response?: string };
+            data?: {
+              id?: number | string;
+              reference?: string;
+              status?: string;
+              amount?: number;
+              currency?: string;
+              channel?: string;
+              gateway_response?: string;
+            };
           };
           if (!verifyRes.ok || !payload.status || !payload.data) {
             return Response.json(
@@ -1877,9 +2106,25 @@ export default {
             );
           }
 
+          const txId = payload.data.id !== undefined ? String(payload.data.id) : undefined;
+          if (txId) {
+            const dupTx = await env.DB.prepare(
+              'SELECT id FROM orders WHERE processor_transaction_id = ? AND id != ?'
+            )
+              .bind(txId, order.id)
+              .first<{ id: string }>();
+            if (dupTx) {
+              return Response.json(
+                { verified: false, error: 'Duplicate Paystack transaction ID rejected.' },
+                { status: 409 }
+              );
+            }
+          }
+
           const confirmed =
             payload.data.status === 'success' &&
             payload.data.currency === 'KES' &&
+            (!payload.data.reference || payload.data.reference === order.reference) &&
             Number(payload.data.amount || 0) >= order.amountKsh * 100;
 
           if (!confirmed) {
@@ -1900,12 +2145,14 @@ export default {
 
           const now = new Date().toISOString();
           order.status = 'paid';
-          order.paystackStatusText = 'Verified on server via Paystack API';
+          order.processor = 'paystack';
+          if (txId) order.processorTransactionId = txId;
+          order.paystackStatusText = `Verified on server via Paystack API (${payload.data.channel || order.channel})`;
           order.paidAt = now;
           await env.DB.prepare(
-            "UPDATE orders SET status = 'paid', paystack_status_text = ?, paid_at = ? WHERE id = ?"
+            "UPDATE orders SET status = 'paid', processor = 'paystack', processor_transaction_id = ?, paystack_status_text = ?, paid_at = ? WHERE id = ?"
           )
-            .bind(order.paystackStatusText, now, order.id)
+            .bind(txId || null, order.paystackStatusText, now, order.id)
             .run();
 
           const edition = await env.DB.prepare(
@@ -1952,7 +2199,13 @@ export default {
 
         const event = JSON.parse(rawBody) as {
           event?: string;
-          data?: { reference?: string; status?: string; amount?: number; currency?: string };
+          data?: {
+            id?: number | string;
+            reference?: string;
+            status?: string;
+            amount?: number;
+            currency?: string;
+          };
         };
 
         if (event.event === 'charge.success' && event.data?.reference && env.DB) {
@@ -1970,17 +2223,28 @@ export default {
               status: string;
             }>();
 
+          const txId = event.data.id !== undefined ? String(event.data.id) : undefined;
+          const dupTx =
+            txId && order
+              ? await env.DB.prepare(
+                  'SELECT id FROM orders WHERE processor_transaction_id = ? AND id != ?'
+                )
+                  .bind(txId, order.id)
+                  .first<{ id: string }>()
+              : null;
+
           if (
             order &&
+            !dupTx &&
             order.status !== 'paid' &&
             event.data.currency === 'KES' &&
             Number(event.data.amount ?? 0) >= order.amount_ksh * 100
           ) {
             const now = new Date().toISOString();
             await env.DB.prepare(
-              "UPDATE orders SET status = 'paid', paystack_status_text = 'Verified via Paystack webhook', paid_at = ? WHERE id = ?"
+              "UPDATE orders SET status = 'paid', processor = 'paystack', processor_transaction_id = ?, paystack_status_text = 'Verified via signed Paystack webhook', paid_at = ? WHERE id = ?"
             )
-              .bind(now, order.id)
+              .bind(txId || null, now, order.id)
               .run();
 
             const ed = await env.DB.prepare(
@@ -2004,6 +2268,409 @@ export default {
               .run();
           }
         }
+        return Response.json({ received: true });
+      }
+
+      // 13b. Official PayPal Orders v2 Initialization (converts KES -> USD server-side)
+      if (pathname === '/api/payments/paypal/initialize' && method === 'POST') {
+        if (!env.DB) return requireD1Response();
+        await ensureD1Ready(env.DB);
+        const auth = await authenticateCustomer(request, env);
+        if (!auth) return jsonError('Authentication required.', 401);
+
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const gameId = String(body.gameId || '');
+        const editionId = String(body.editionId || '') as EditionKey;
+        const idempotencyKey =
+          (request.headers.get('idempotency-key') || String(body.idempotencyKey || ''))
+            .trim()
+            .slice(0, 128) || undefined;
+
+        const user = await env.DB.prepare('SELECT id, full_name, email FROM users WHERE id = ?')
+          .bind(auth.sub)
+          .first<{ id: string; full_name: string; email: string }>();
+        const game = await loadSingleGameFromD1(env.DB, gameId);
+        const edition = game?.editions.find((e) => e.id === editionId);
+        if (!user || !game || !edition) {
+          return jsonError('Game edition or customer account not found.', 404);
+        }
+        if (edition.availability !== 'available') {
+          return jsonError(`${edition.label} is marked Coming Soon and is not yet available.`, 400);
+        }
+        if (edition.priceKsh <= 0) {
+          return jsonError('Free editions do not require payment. Download directly.', 400);
+        }
+
+        const owned = await env.DB.prepare(
+          'SELECT id FROM library_entitlements WHERE user_id = ? AND game_id = ? AND edition_id = ?'
+        )
+          .bind(user.id, game.id, edition.id)
+          .first<{ id: string }>();
+        const paidOrderRow = await env.DB.prepare(
+          "SELECT id, paid_at FROM orders WHERE user_id = ? AND game_id = ? AND edition_id = ? AND status = 'paid' LIMIT 1"
+        )
+          .bind(user.id, game.id, edition.id)
+          .first<{ id: string; paid_at: string | null }>();
+        if (owned || paidOrderRow) {
+          if (paidOrderRow && !owned) {
+            await env.DB.prepare(
+              'INSERT OR IGNORE INTO library_entitlements (id, user_id, game_id, edition_id, order_id, granted_at, installed_version) VALUES (?, ?, ?, ?, ?, ?, ?)'
+            )
+              .bind(
+                crypto.randomUUID(),
+                user.id,
+                game.id,
+                edition.id,
+                paidOrderRow.id,
+                paidOrderRow.paid_at || new Date().toISOString(),
+                edition.version || '1.0.0'
+              )
+              .run();
+          }
+          return jsonError('You already own this edition in your Library.', 409);
+        }
+
+        if (idempotencyKey) {
+          const byKeyRow = await env.DB.prepare(
+            "SELECT * FROM orders WHERE user_id = ? AND idempotency_key = ? AND channel = 'paypal' AND status = 'pending' AND authorization_url IS NOT NULL AND processor_order_id IS NOT NULL LIMIT 1"
+          )
+            .bind(user.id, idempotencyKey)
+            .first<Record<string, unknown>>();
+          if (byKeyRow) {
+            const byKey = mapOrderRow(byKeyRow);
+            return Response.json({
+              configured: true,
+              reused: true,
+              reference: byKey.reference,
+              paypalOrderId: byKey.processorOrderId,
+              approvalUrl: byKey.authorizationUrl,
+              settlementCurrency: byKey.settlementCurrency || 'USD',
+              settlementAmount: byKey.settlementAmount,
+              order: byKey,
+            });
+          }
+        }
+
+        const cutoffIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+        const recentRow = await env.DB.prepare(
+          "SELECT * FROM orders WHERE user_id = ? AND game_id = ? AND edition_id = ? AND channel = 'paypal' AND status = 'pending' AND authorization_url IS NOT NULL AND processor_order_id IS NOT NULL AND created_at >= ? ORDER BY created_at DESC LIMIT 1"
+        )
+          .bind(user.id, game.id, edition.id, cutoffIso)
+          .first<Record<string, unknown>>();
+        if (recentRow) {
+          const recentOrder = mapOrderRow(recentRow);
+          return Response.json({
+            configured: true,
+            reused: true,
+            reference: recentOrder.reference,
+            paypalOrderId: recentOrder.processorOrderId,
+            approvalUrl: recentOrder.authorizationUrl,
+            settlementCurrency: recentOrder.settlementCurrency || 'USD',
+            settlementAmount: recentOrder.settlementAmount,
+            order: recentOrder,
+          });
+        }
+
+        const tokenRes = await getPayPalAccessToken(env);
+        if (!tokenRes.ok) {
+          return Response.json({ configured: false, error: tokenRes.error }, { status: tokenRes.status });
+        }
+
+        const randBytes = new Uint8Array(4);
+        crypto.getRandomValues(randBytes);
+        const reference = `SC-PP-${Date.now()}-${bytesToHex(randBytes).toUpperCase()}`;
+        const amountUsd = convertKshToUsdString(edition.priceKsh, tokenRes.kesPerUsd);
+        const appUrl = (env.APP_URL || url.origin).replace(/\/$/, '');
+
+        const created = await createPayPalOrder({
+          accessToken: tokenRes.accessToken,
+          baseUrl: tokenRes.baseUrl,
+          reference,
+          amountUsd,
+          gameTitle: game.title,
+          editionLabel: edition.label,
+          returnUrl: `${appUrl}/?paypal_ref=${encodeURIComponent(reference)}`,
+          cancelUrl: `${appUrl}/?paypal_cancelled=${encodeURIComponent(reference)}`,
+        });
+
+        if (!created.ok) {
+          return Response.json({ configured: true, error: created.error }, { status: 502 });
+        }
+
+        const order: OrderRecord = {
+          id: crypto.randomUUID(),
+          reference,
+          userId: user.id,
+          customerEmail: user.email,
+          customerName: user.full_name,
+          gameId: game.id,
+          gameTitle: game.title,
+          editionId: edition.id,
+          editionLabel: edition.label,
+          amountKsh: edition.priceKsh,
+          currency: 'KES',
+          channel: 'paypal',
+          processor: 'paypal',
+          processorOrderId: created.paypalOrderId,
+          settlementCurrency: 'USD',
+          settlementAmount: amountUsd,
+          authorizationUrl: created.approvalUrl,
+          idempotencyKey,
+          status: 'pending',
+          paystackStatusText: `Initialized via PayPal (${tokenRes.mode}) — $${amountUsd} USD awaiting buyer approval`,
+          createdAt: new Date().toISOString(),
+          paidAt: null,
+        };
+        await insertOrderInD1(env.DB, order);
+
+        return Response.json({
+          configured: true,
+          reference,
+          paypalOrderId: created.paypalOrderId,
+          approvalUrl: created.approvalUrl,
+          settlementCurrency: 'USD',
+          settlementAmount: amountUsd,
+          order,
+        });
+      }
+
+      // 13c. Official PayPal Capture & Server-side Verification
+      const paypalVerifyMatch = pathname.match(/^\/api\/payments\/paypal\/verify\/([^/]+)$/);
+      if (
+        (pathname === '/api/payments/paypal/capture' && method === 'POST') ||
+        (paypalVerifyMatch && method === 'GET')
+      ) {
+        if (!env.DB) return requireD1Response();
+        await ensureD1Ready(env.DB);
+        const auth = await authenticateCustomer(request, env);
+        if (!auth) return jsonError('Authentication required.', 401);
+
+        let reference = '';
+        if (paypalVerifyMatch) {
+          reference = decodeURIComponent(paypalVerifyMatch[1]).trim();
+        } else {
+          const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+          reference = String(body.reference || body.paypalOrderId || '').trim();
+        }
+        if (!reference) {
+          return Response.json(
+            { verified: false, error: 'PayPal order reference is required.' },
+            { status: 400 }
+          );
+        }
+
+        const row = await env.DB.prepare(
+          "SELECT * FROM orders WHERE user_id = ? AND channel = 'paypal' AND (reference = ? OR processor_order_id = ?) LIMIT 1"
+        )
+          .bind(auth.sub, reference, reference)
+          .first<Record<string, unknown>>();
+        if (!row) {
+          return Response.json(
+            { verified: false, error: 'PayPal order reference not found for your account.' },
+            { status: 404 }
+          );
+        }
+
+        const order = mapOrderRow(row);
+        if (order.status === 'paid') {
+          return Response.json({ verified: true, order });
+        }
+        if (!order.processorOrderId) {
+          return Response.json(
+            { verified: false, error: 'Order has no PayPal order ID.' },
+            { status: 400 }
+          );
+        }
+
+        const tokenRes = await getPayPalAccessToken(env);
+        if (!tokenRes.ok) {
+          return Response.json(
+            { verified: false, error: tokenRes.error },
+            { status: tokenRes.status }
+          );
+        }
+
+        const expectedUsd =
+          order.settlementAmount || convertKshToUsdString(order.amountKsh, tokenRes.kesPerUsd);
+        const result = await verifyAndCapturePayPalOrder({
+          accessToken: tokenRes.accessToken,
+          baseUrl: tokenRes.baseUrl,
+          paypalOrderId: order.processorOrderId,
+          expectedReference: order.reference,
+          expectedAmountUsd: expectedUsd,
+        });
+
+        if (!result.verified) {
+          if (result.terminalFailure) order.status = 'failed';
+          order.paystackStatusText = `PayPal status: ${result.orderStatus} (${result.failureReason || 'unverified'})`;
+          await env.DB.prepare('UPDATE orders SET status = ?, paystack_status_text = ? WHERE id = ?')
+            .bind(order.status, order.paystackStatusText, order.id)
+            .run();
+          return Response.json(
+            {
+              verified: false,
+              order,
+              error:
+                result.failureReason ||
+                'PayPal payment has not been completed yet. Downloads remain locked.',
+            },
+            { status: 402 }
+          );
+        }
+
+        if (result.captureId) {
+          const dupCapture = await env.DB.prepare(
+            'SELECT id FROM orders WHERE processor_transaction_id = ? AND id != ?'
+          )
+            .bind(result.captureId, order.id)
+            .first<{ id: string }>();
+          if (dupCapture) {
+            return Response.json(
+              { verified: false, error: 'Duplicate PayPal capture ID rejected.' },
+              { status: 409 }
+            );
+          }
+        }
+
+        const now = new Date().toISOString();
+        order.status = 'paid';
+        order.processor = 'paypal';
+        if (result.captureId) order.processorTransactionId = result.captureId;
+        order.paystackStatusText = `Verified & captured via PayPal API ($${result.value || expectedUsd} ${result.currency || 'USD'})`;
+        order.paidAt = now;
+        await env.DB.prepare(
+          "UPDATE orders SET status = 'paid', processor = 'paypal', processor_transaction_id = ?, paystack_status_text = ?, paid_at = ? WHERE id = ?"
+        )
+          .bind(result.captureId || null, order.paystackStatusText, now, order.id)
+          .run();
+
+        const edition = await env.DB.prepare(
+          'SELECT version FROM game_editions WHERE game_id = ? AND id = ?'
+        )
+          .bind(order.gameId, order.editionId)
+          .first<{ version: string }>();
+
+        await env.DB.prepare(
+          'INSERT OR IGNORE INTO library_entitlements (id, user_id, game_id, edition_id, order_id, granted_at, installed_version) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )
+          .bind(
+            crypto.randomUUID(),
+            auth.sub,
+            order.gameId,
+            order.editionId,
+            order.id,
+            now,
+            edition?.version || '1.0.0'
+          )
+          .run();
+
+        return Response.json({ verified: true, order });
+      }
+
+      // 13d. PayPal Signed Webhook Verification
+      if (pathname === '/api/payments/paypal/webhook' && method === 'POST') {
+        const event = (await request.json().catch(() => null)) as {
+          event_type?: string;
+          resource?: {
+            id?: string;
+            status?: string;
+            custom_id?: string;
+            amount?: { currency_code?: string; value?: string };
+            supplementary_data?: { related_ids?: { order_id?: string } };
+          };
+        } | null;
+
+        if (!event) {
+          return jsonError('Invalid PayPal webhook JSON payload.', 400);
+        }
+
+        const sigRes = await verifyPayPalWebhookSignature({
+          env,
+          headers: {
+            authAlgo: request.headers.get('paypal-auth-algo') || '',
+            certUrl: request.headers.get('paypal-cert-url') || '',
+            transmissionId: request.headers.get('paypal-transmission-id') || '',
+            transmissionSig: request.headers.get('paypal-transmission-sig') || '',
+            transmissionTime: request.headers.get('paypal-transmission-time') || '',
+          },
+          webhookEvent: event,
+        });
+
+        if (!sigRes.ok) {
+          return jsonError(sigRes.error || 'Invalid PayPal webhook signature.', 401);
+        }
+
+        if (event.event_type === 'PAYMENT.CAPTURE.COMPLETED' && event.resource && env.DB) {
+          await ensureD1Ready(env.DB);
+          const capture = event.resource;
+          const captureId = String(capture.id || '').trim();
+          const paypalOrderId = String(capture.supplementary_data?.related_ids?.order_id || '').trim();
+          const reference = String(capture.custom_id || '').trim();
+
+          let row: Record<string, unknown> | null = null;
+          if (reference) {
+            row = await env.DB.prepare(
+              "SELECT * FROM orders WHERE channel = 'paypal' AND reference = ? LIMIT 1"
+            )
+              .bind(reference)
+              .first<Record<string, unknown>>();
+          }
+          if (!row && paypalOrderId) {
+            row = await env.DB.prepare(
+              "SELECT * FROM orders WHERE channel = 'paypal' AND processor_order_id = ? LIMIT 1"
+            )
+              .bind(paypalOrderId)
+              .first<Record<string, unknown>>();
+          }
+
+          if (row) {
+            const order = mapOrderRow(row);
+            const dupCapture = captureId
+              ? await env.DB.prepare(
+                  'SELECT id FROM orders WHERE processor_transaction_id = ? AND id != ?'
+                )
+                  .bind(captureId, order.id)
+                  .first<{ id: string }>()
+              : null;
+
+            if (
+              !dupCapture &&
+              order.status !== 'paid' &&
+              capture.status === 'COMPLETED' &&
+              capture.amount?.currency_code === 'USD' &&
+              Math.round(Number(capture.amount?.value || 0) * 100) >=
+                Math.round(Number(order.settlementAmount || '0') * 100)
+            ) {
+              const now = new Date().toISOString();
+              await env.DB.prepare(
+                "UPDATE orders SET status = 'paid', processor = 'paypal', processor_transaction_id = ?, paystack_status_text = 'Verified via PayPal webhook API', paid_at = ? WHERE id = ?"
+              )
+                .bind(captureId || null, now, order.id)
+                .run();
+
+              const ed = await env.DB.prepare(
+                'SELECT version FROM game_editions WHERE game_id = ? AND id = ?'
+              )
+                .bind(order.gameId, order.editionId)
+                .first<{ version: string }>();
+
+              await env.DB.prepare(
+                'INSERT OR IGNORE INTO library_entitlements (id, user_id, game_id, edition_id, order_id, granted_at, installed_version) VALUES (?, ?, ?, ?, ?, ?, ?)'
+              )
+                .bind(
+                  crypto.randomUUID(),
+                  order.userId,
+                  order.gameId,
+                  order.editionId,
+                  order.id,
+                  now,
+                  ed?.version || 'latest'
+                )
+                .run();
+            }
+          }
+        }
+
         return Response.json({ received: true });
       }
 
@@ -3681,6 +4348,15 @@ export default {
 };
 
 function mapOrderRow(row: Record<string, unknown>): OrderRecord {
+  const rawChannel = String(row.channel || 'card');
+  const channel: PaymentChannel = (
+    ['mpesa', 'card', 'paypal', 'google_pay', 'apple_pay'].includes(rawChannel)
+      ? rawChannel
+      : 'card'
+  ) as PaymentChannel;
+  const rawProcessor = String(row.processor || (channel === 'paypal' ? 'paypal' : 'paystack'));
+  const processor: PaymentProcessor = rawProcessor === 'paypal' ? 'paypal' : 'paystack';
+
   return {
     id: String(row.id),
     reference: String(row.reference),
@@ -3693,7 +4369,16 @@ function mapOrderRow(row: Record<string, unknown>): OrderRecord {
     editionLabel: String(row.edition_label),
     amountKsh: Number(row.amount_ksh || 0),
     currency: 'KES',
-    channel: (row.channel === 'mpesa' ? 'mpesa' : 'card') as OrderRecord['channel'],
+    channel,
+    processor,
+    processorOrderId: row.processor_order_id ? String(row.processor_order_id) : undefined,
+    processorTransactionId: row.processor_transaction_id
+      ? String(row.processor_transaction_id)
+      : undefined,
+    settlementCurrency: row.settlement_currency === 'USD' ? 'USD' : 'KES',
+    settlementAmount: row.settlement_amount ? String(row.settlement_amount) : undefined,
+    authorizationUrl: row.authorization_url ? String(row.authorization_url) : undefined,
+    idempotencyKey: row.idempotency_key ? String(row.idempotency_key) : undefined,
     mpesaPhone: row.mpesa_phone ? String(row.mpesa_phone) : undefined,
     status: String(row.status) as OrderStatus,
     paystackStatusText: String(row.paystack_status_text || ''),
@@ -3739,9 +4424,11 @@ async function insertOrderInD1(db: D1DatabaseBinding, order: OrderRecord): Promi
     .prepare(
       `INSERT INTO orders (
         id, reference, user_id, customer_email, customer_name, game_id, game_title,
-        edition_id, edition_label, amount_ksh, currency, channel, mpesa_phone,
-        status, paystack_status_text, created_at, paid_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        edition_id, edition_label, amount_ksh, currency, channel, processor,
+        processor_order_id, processor_transaction_id, settlement_currency, settlement_amount,
+        authorization_url, idempotency_key, mpesa_phone, status, paystack_status_text,
+        created_at, paid_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
       order.id,
@@ -3756,6 +4443,13 @@ async function insertOrderInD1(db: D1DatabaseBinding, order: OrderRecord): Promi
       order.amountKsh,
       order.currency,
       order.channel,
+      order.processor || (order.channel === 'paypal' ? 'paypal' : 'paystack'),
+      order.processorOrderId || null,
+      order.processorTransactionId || null,
+      order.settlementCurrency || (order.channel === 'paypal' ? 'USD' : 'KES'),
+      order.settlementAmount || null,
+      order.authorizationUrl || null,
+      order.idempotencyKey || null,
       order.mpesaPhone || null,
       order.status,
       order.paystackStatusText,

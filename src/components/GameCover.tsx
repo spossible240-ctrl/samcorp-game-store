@@ -1,17 +1,34 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Gamepad2 } from 'lucide-react';
+import { resolveGameArtworkSrc } from '../lib/gameArt';
 
 interface GameCoverProps {
   src: string;
   alt: string;
   title: string;
+  gameId?: string;
   className?: string;
+  loading?: 'eager' | 'lazy';
 }
 
-export function GameCover({ src, alt, title, className = '' }: GameCoverProps) {
+export function GameCover({
+  src,
+  alt,
+  title,
+  gameId,
+  className = '',
+  loading = 'eager',
+}: GameCoverProps) {
+  const resolvedSrc = resolveGameArtworkSrc(src, gameId);
   const [failed, setFailed] = useState(false);
+  const [loaded, setLoaded] = useState(false);
 
-  const isSvgFallback = !src || src.startsWith('svg:') || failed;
+  useEffect(() => {
+    setFailed(false);
+    setLoaded(false);
+  }, [resolvedSrc]);
+
+  const isSvgFallback = !resolvedSrc || resolvedSrc.startsWith('svg:') || failed;
 
   if (isSvgFallback) {
     return (
@@ -21,7 +38,7 @@ export function GameCover({ src, alt, title, className = '' }: GameCoverProps) {
         aria-label={alt}
       >
         <svg
-          className="absolute inset-0 h-full w-full opacity-20"
+          className="absolute inset-0 h-full w-full opacity-25"
           viewBox="0 0 400 300"
           fill="none"
           aria-hidden="true"
@@ -45,12 +62,17 @@ export function GameCover({ src, alt, title, className = '' }: GameCoverProps) {
   }
 
   return (
-    <img
-      src={src}
-      alt={alt}
-      referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
-      className={className}
-    />
+    <div className="relative h-full w-full overflow-hidden bg-zinc-950">
+      {!loaded && <div className="samcorp-skeleton absolute inset-0" aria-hidden="true" />}
+      <img
+        src={resolvedSrc}
+        alt={alt}
+        loading={loading}
+        referrerPolicy="no-referrer"
+        onLoad={() => setLoaded(true)}
+        onError={() => setFailed(true)}
+        className={`${className} transition-opacity duration-300 ${loaded ? 'opacity-100' : 'opacity-0'}`}
+      />
+    </div>
   );
 }

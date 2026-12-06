@@ -23,6 +23,11 @@ bucket_name = "samcorp-game-files"
 [vars]
 APP_NAME = "SAMCORP GAME STORE"
 R2_BUCKET_NAME = "samcorp-game-files"
+PAYPAL_MODE = "sandbox"
+PAYPAL_KES_PER_USD = "129"
+# Enable only after activating each wallet in Paystack Dashboard & testing in test mode:
+PAYSTACK_GOOGLE_PAY_ENABLED = "false"
+PAYSTACK_APPLE_PAY_ENABLED = "false"
 
 [[d1_databases]]
 binding = "DB"
@@ -31,6 +36,9 @@ database_id = "241848cc-e42a-4a84-bf51-9b47966f8503"
 
 # Configure secrets via Wrangler CLI or Cloudflare Dashboard (never commit secret values here):
 # npx wrangler secret put PAYSTACK_SECRET_KEY
+# npx wrangler secret put PAYPAL_CLIENT_ID
+# npx wrangler secret put PAYPAL_CLIENT_SECRET
+# npx wrangler secret put PAYPAL_WEBHOOK_ID
 # npx wrangler secret put SESSION_SECRET
 # npx wrangler secret put ADMIN_PASSCODE
 #

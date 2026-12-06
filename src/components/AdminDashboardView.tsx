@@ -25,12 +25,20 @@ import {
 } from 'lucide-react';
 import {
   api,
+  formatOrderMethodLabel,
   type AdminOverview,
   type AdminStatus,
   type CloudflareManagementReport,
   type R2RoundTripReport,
 } from '../lib/api';
-import type { Announcement, EditionKey, GameCategory, GameProduct } from '../types';
+import { formatUsdPrice } from '../lib/currency';
+import type {
+  Announcement,
+  EditionKey,
+  GameCategory,
+  GameProduct,
+  PaymentCapabilitiesResponse,
+} from '../types';
 
 const EDITION_BUILD_META: Record<
   EditionKey,
@@ -212,6 +220,8 @@ export function AdminDashboardView({
   } | null>(null);
   const [cfVerifyLoading, setCfVerifyLoading] = useState(false);
   const [cfVerifyReport, setCfVerifyReport] = useState<CloudflareManagementReport | null>(null);
+  const [paymentCapabilities, setPaymentCapabilities] =
+    useState<PaymentCapabilitiesResponse | null>(null);
 
   // Announcement Form
   const [annTitle, setAnnTitle] = useState('');
@@ -230,8 +240,12 @@ export function AdminDashboardView({
 
   async function loadOverview(token: string, preserveActiveUploads = false) {
     try {
-      const data = await api.getAdminOverview(token);
+      const [data, caps] = await Promise.all([
+        api.getAdminOverview(token),
+        api.getPaymentCapabilities().catch(() => null),
+      ]);
       setOverview(data);
+      if (caps) setPaymentCapabilities(caps);
       if (data.games.length > 0 && !selectedGameId) {
         syncEditorWithGame(data.games[0], preserveActiveUploads);
       } else if (selectedGameId) {
@@ -960,14 +974,14 @@ export function AdminDashboardView({
     const isClaimFlow = status && !status.envPasscodeConfigured && !status.claimed;
     return (
       <div className="mx-auto max-w-md px-4 py-16 sm:px-6">
-        <div className="rounded-2xl border border-zinc-800 bg-[#121216] p-6 sm:p-8">
+        <div className="samcorp-surface-elevated rounded-2xl p-6 sm:p-8">
           <div className="mb-5 flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900">
+            <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/[0.12] bg-zinc-900">
               <Lock className="h-5 w-5 text-zinc-200" />
             </div>
             <div>
-              <h1 className="font-display text-xl font-semibold text-zinc-100">
-                {isClaimFlow ? 'Claim Admin Access' : 'Admin Dashboard Sign In'}
+              <h1 className="font-display text-xl font-semibold text-white">
+                {isClaimFlow ? 'Claim Admin Access' : 'Admin Console Sign In'}
               </h1>
               <p className="text-xs text-zinc-400">
                 {isClaimFlow
@@ -1020,10 +1034,11 @@ export function AdminDashboardView({
   const selectedGame = overview?.games.find((g) => g.id === selectedGameId) || null;
 
   return (
-    <div className="mx-auto max-w-6xl space-y-8 px-4 py-8 pb-16 sm:px-6">
-      <div className="flex flex-col gap-4 border-b border-zinc-800 pb-6 sm:flex-row sm:items-center sm:justify-between">
+    <div className="mx-auto max-w-6xl space-y-8 px-4 py-8 pb-20 sm:px-6">
+      <div className="flex flex-col gap-4 border-b border-white/[0.08] pb-6 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="font-display text-3xl font-bold text-zinc-100">
+          <div className="text-xs text-zinc-400">SAMCORP Interactive · Operations &amp; Publishing</div>
+          <h1 className="mt-1 font-display text-3xl font-bold tracking-tight text-white">
             SAMCORP Admin Console
           </h1>
           <p className="mt-1 text-xs text-zinc-400">
@@ -1039,7 +1054,7 @@ export function AdminDashboardView({
               setChangePasscodeOpen((prev) => !prev);
               setPasscodeError(null);
             }}
-            className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-800"
+            className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-white/[0.12] bg-[#111115] px-4 py-2 text-xs font-medium text-zinc-200 transition-colors hover:border-white/[0.25] hover:bg-zinc-900"
           >
             <KeyRound className="h-3.5 w-3.5" />
             {changePasscodeOpen ? 'Close Passcode Settings' : 'Change Passcode'}
@@ -1048,12 +1063,45 @@ export function AdminDashboardView({
           <button
             type="button"
             onClick={onAdminLogout}
-            className="min-h-[40px] rounded-lg border border-zinc-700 px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+            className="min-h-[40px] rounded-lg border border-white/[0.12] px-4 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-900"
           >
             Lock Admin Session
           </button>
         </div>
       </div>
+
+      {overview && (
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div className="samcorp-surface rounded-xl p-4">
+            <div className="text-[11px] text-zinc-400">Catalog Titles</div>
+            <div className="mt-1 font-mono text-xl font-semibold text-white tabular-nums">
+              {overview.games.length}
+            </div>
+          </div>
+          <div className="samcorp-surface rounded-xl p-4">
+            <div className="text-[11px] text-zinc-400">Registered Customers</div>
+            <div className="mt-1 font-mono text-xl font-semibold text-white tabular-nums">
+              {overview.customers.length}
+            </div>
+          </div>
+          <div className="samcorp-surface rounded-xl p-4">
+            <div className="text-[11px] text-zinc-400">Total Orders</div>
+            <div className="mt-1 font-mono text-xl font-semibold text-white tabular-nums">
+              {overview.orders.length}
+            </div>
+          </div>
+          <div className="samcorp-surface rounded-xl p-4">
+            <div className="text-[11px] text-zinc-400">Private R2 Storage</div>
+            <div
+              className={`mt-1 font-mono text-sm font-semibold ${
+                overview.storageStatus?.connected ? 'text-emerald-400' : 'text-amber-300'
+              }`}
+            >
+              {overview.storageStatus?.connected ? 'Connected' : 'Not Connected'}
+            </div>
+          </div>
+        </div>
+      )}
 
       {changePasscodeOpen && (
         <section
@@ -1396,7 +1444,7 @@ export function AdminDashboardView({
                   min={0}
                   value={newPrice}
                   onChange={(e) => setNewPrice(Number(e.target.value))}
-                  placeholder="Windows Full (KSh)"
+                  placeholder="Base Price Units"
                   className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2.5 font-mono text-sm text-zinc-100"
                 />
               </div>
@@ -2064,7 +2112,7 @@ export function AdminDashboardView({
                                     {meta.tierTag} ·{' '}
                                     {draft.priceKsh === 0
                                       ? 'FREE DEMO (No payment required)'
-                                      : `KSh ${Number(draft.priceKsh || 0).toLocaleString()} (Verified purchase required)`}
+                                      : `${formatUsdPrice(Number(draft.priceKsh || 0), paymentCapabilities?.paypalKesPerUsd, { includeCurrencyCode: true })} (Verified purchase required)`}
                                   </div>
                                 </div>
                               </div>
@@ -2123,7 +2171,9 @@ export function AdminDashboardView({
                             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                               <div>
                                 <label className="mb-1 block text-[11px] text-zinc-400">
-                                  Price (KSh, 0 = Free)
+                                  Price Units (0 = Free · ≈{' '}
+                                  {formatUsdPrice(Number(draft.priceKsh || 0), paymentCapabilities?.paypalKesPerUsd, { freeLabel: '$0.00' })}
+                                  )
                                 </label>
                                 <input
                                   type="number"
@@ -2365,11 +2415,56 @@ export function AdminDashboardView({
       {/* Tab 2: Orders & Customers */}
       {tab === 'orders' && overview && (
         <div className="space-y-8">
+          {paymentCapabilities && (
+            <div className="rounded-xl border border-zinc-800 bg-[#121216] p-5">
+              <div className="flex flex-col gap-2 border-b border-zinc-800 pb-4 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <h2 className="font-display text-base font-semibold text-zinc-100">
+                    Payment Processors &amp; Checkout Readiness
+                  </h2>
+                  <p className="mt-0.5 text-xs text-zinc-400">
+                    Paystack: <span className="font-mono text-zinc-200">{paymentCapabilities.paystackMode}</span> · PayPal:{' '}
+                    <span className="font-mono text-zinc-200">{paymentCapabilities.paypalMode}</span>
+                  </p>
+                </div>
+                {paymentCapabilities.missingEnvVars.length > 0 && (
+                  <div className="font-mono text-[11px] text-amber-300">
+                    Missing / Inactive: {paymentCapabilities.missingEnvVars.join(', ')}
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+                {paymentCapabilities.methods.map((m) => (
+                  <div
+                    key={m.id}
+                    className="rounded-lg border border-zinc-800 bg-zinc-950 p-3.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-zinc-100">{m.label}</span>
+                      <span
+                        className={`font-mono text-[11px] ${
+                          m.enabled ? 'text-emerald-400' : 'text-amber-300'
+                        }`}
+                      >
+                        {m.enabled ? `ENABLED (${m.mode.toUpperCase()})` : 'NOT ACTIVE'}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px] text-zinc-400">
+                      {m.chargeCurrency} · {m.feeSummary}
+                    </div>
+                    <p className="mt-1.5 leading-relaxed text-[11px] text-zinc-400">{m.reason}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="overflow-hidden rounded-xl border border-zinc-800 bg-[#121216]">
             <div className="flex items-center gap-2 border-b border-zinc-800 px-5 py-4">
               <ShoppingBag className="h-4 w-4 text-zinc-400" />
               <h2 className="font-display text-base font-semibold text-zinc-100">
-                Paystack Orders ({overview.orders.length})
+                Orders &amp; Payments ({overview.orders.length})
               </h2>
             </div>
             {overview.orders.length === 0 ? (
@@ -2398,10 +2493,15 @@ export function AdminDashboardView({
                           {o.gameTitle} · {o.editionLabel}
                         </td>
                         <td className="px-4 py-3 text-zinc-400">
-                          {o.channel === 'mpesa' ? `M-Pesa ${o.mpesaPhone || ''}` : 'Card'}
+                          {formatOrderMethodLabel(o)}
                         </td>
                         <td className="px-4 py-3 font-mono text-zinc-200 tabular-nums">
-                          KSh {o.amountKsh.toLocaleString()}
+                          {o.settlementCurrency === 'USD' && o.settlementAmount
+                            ? `$${o.settlementAmount} USD`
+                            : formatUsdPrice(o.amountKsh, paymentCapabilities?.paypalKesPerUsd, {
+                                freeLabel: '$0.00 USD',
+                                includeCurrencyCode: true,
+                              })}
                         </td>
                         <td className="px-4 py-3 font-medium text-zinc-200">
                           {o.status.toUpperCase()}
@@ -2447,7 +2547,10 @@ export function AdminDashboardView({
                           {c.ownedCount}
                         </td>
                         <td className="px-4 py-3 font-mono text-zinc-200 tabular-nums">
-                          KSh {c.totalSpentKsh.toLocaleString()}
+                          {formatUsdPrice(c.totalSpentKsh, paymentCapabilities?.paypalKesPerUsd, {
+                            freeLabel: '$0.00 USD',
+                            includeCurrencyCode: true,
+                          })}
                         </td>
                       </tr>
                     ))}

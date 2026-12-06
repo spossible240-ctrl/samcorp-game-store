@@ -14,9 +14,9 @@ export const SEED_GAMES: GameProduct[] = [
     isLatest: true,
     isDemoData: true,
     shortDescription:
-      'High-speed coastal highway racing with active police pursuits, drift physics, two circuits, and eight cars. Free Windows Lite demo available now; Windows Full Edition at KSh 200.',
+      'High-speed coastal highway racing with active police pursuits, drift physics, two circuits, and eight cars. Free Windows Lite demo available now; Windows Full Edition at $1.55.',
     fullDescription:
-      'APEX HORIZON is SAMCORP Interactive’s Windows street and circuit racing title built on Direct3D 12. Tear through Coastal Circuit against traffic and police cruiser pursuits, chain drifts with SPACE, switch between chase and F6 Film cameras, and track your runs across the Garage, Map, and Stats menus. Windows Full Edition unlocks Two Circuits and Eight Cars for KSh 200, while Windows Lite is available as a Free Demo. Note: Payment processing and binary distribution remain in demonstration mode until real build archives and Paystack credentials are configured.',
+      'APEX HORIZON is SAMCORP Interactive’s Windows street and circuit racing title built on Direct3D 12. Tear through Coastal Circuit against traffic and police cruiser pursuits, chain drifts with SPACE, switch between chase and F6 Film cameras, and track your runs across the Garage, Map, and Stats menus. Windows Full Edition unlocks Two Circuits and Eight Cars for $1.55, while Windows Lite is available as a Free Demo.',
     coverImage: '/assets/aistudio/Screenshot_2026-12-02_124732_4f06496e.png',
     heroImage: '/assets/aistudio/Screenshot_2026-12-02_124732_4f06496e.png',
     screenshots: [
@@ -28,7 +28,7 @@ export const SEED_GAMES: GameProduct[] = [
     videoUrl: null,
     features: [
       'Windows Lite FREE DEMO available directly with no payment required',
-      'Windows Full Edition (KSh 200): Two Circuits and Eight Cars unlocked in Garage',
+      'Windows Full Edition ($1.55): Two Circuits and Eight Cars unlocked in Garage',
       'Coastal Circuit sunset runs with dynamic police pursuit units and highway traffic',
       'Responsive WASD driving, SPACE drift control, C camera cycling, and F6 Film mode',
       'Built-in Garage, Map, Stats tracking, lap timer, and analog speedometer HUD',
@@ -568,7 +568,7 @@ export const SEED_ANNOUNCEMENTS: Announcement[] = [
     title: 'APEX HORIZON v1.4.2 Update & Windows Lite Free Demo Live',
     category: 'Release',
     publishedAt: '2026-11-28',
-    body: 'SAMCORP Interactive has released v1.4.2 for APEX HORIZON featuring calibrated wet-asphalt physics. Try the Windows Lite edition for free with no payment required, or unlock the Windows Full Edition for KSh 200.',
+    body: 'SAMCORP Interactive has released v1.4.2 for APEX HORIZON featuring calibrated wet-asphalt physics. Try the Windows Lite edition for free with no payment required, or unlock the Windows Full Edition for $1.55.',
     pinned: true,
   },
   {
@@ -581,10 +581,10 @@ export const SEED_ANNOUNCEMENTS: Announcement[] = [
   },
   {
     id: 'ann-paystack-arch',
-    title: 'Paystack Kenyan M-Pesa & Visa/Mastercard Verification Architecture',
+    title: 'Global Verified Checkout & Private Signed Delivery Architecture',
     category: 'Security',
     publishedAt: '2026-11-12',
-    body: 'SAMCORP GAME STORE enforces strict server-side Paystack verification before unlocking paid game downloads. Full builds remain stored in private access-controlled storage and are served via temporary signed links.',
+    body: 'SAMCORP GAME STORE enforces strict server-side payment verification before unlocking paid game downloads. Full builds remain stored in private access-controlled cloud storage and are served via temporary signed links.',
     pinned: false,
   },
 ];

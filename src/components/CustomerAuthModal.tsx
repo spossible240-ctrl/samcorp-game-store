@@ -51,27 +51,31 @@ export function CustomerAuthModal({
       aria-modal="true"
       aria-labelledby="customer-auth-title"
     >
-      <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-[#121216] p-6 shadow-2xl">
-        <div className="mb-5 flex items-center justify-between">
+      <div className="samcorp-surface-elevated w-full max-w-md rounded-2xl p-6">
+        <div className="mb-5 flex items-center justify-between border-b border-white/[0.08] pb-4">
           <div>
-            <h2 id="customer-auth-title" className="font-display text-xl font-semibold text-zinc-100">
-              {mode === 'login' ? 'Sign in to SAMCORP' : 'Create SAMCORP Account'}
+            <div className="text-[11px] font-medium text-zinc-400">SAMCORP ACCOUNT</div>
+            <h2
+              id="customer-auth-title"
+              className="mt-0.5 font-display text-xl font-semibold text-white"
+            >
+              {mode === 'login' ? 'Sign in to SAMCORP' : 'Create Customer Account'}
             </h2>
             <p className="mt-1 text-xs text-zinc-400">
-              Access your Library, verified purchases, and game updates.
+              Access your Library, verified purchases, wishlist, and game updates.
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100 focus-visible:outline-2 focus-visible:outline-zinc-300"
+            className="flex h-10 w-10 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-white focus-visible:outline-2 focus-visible:outline-zinc-300"
             aria-label="Close modal"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
-        <div className="mb-5 grid grid-cols-2 gap-1 rounded-lg bg-zinc-900 p-1">
+        <div className="mb-5 grid grid-cols-2 gap-1 rounded-lg border border-white/[0.06] bg-zinc-950 p-1">
           <button
             type="button"
             onClick={() => {
@@ -121,7 +125,7 @@ export function CustomerAuthModal({
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
                 placeholder="Samuel Kariuki"
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 focus:border-zinc-500 focus:outline-none"
+                className="w-full rounded-lg border border-white/[0.1] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 focus:border-zinc-400 focus:outline-none"
               />
             </div>
           )}
@@ -137,28 +141,31 @@ export function CustomerAuthModal({
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="player@example.com"
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 focus:border-zinc-500 focus:outline-none"
+              className="w-full rounded-lg border border-white/[0.1] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 focus:border-zinc-400 focus:outline-none"
             />
           </div>
 
           {mode === 'register' && (
             <div>
               <label className="mb-1.5 block text-xs font-medium text-zinc-300" htmlFor="auth-phone">
-                M-Pesa / Contact Phone (Optional)
+                Contact Phone (Optional)
               </label>
               <input
                 id="auth-phone"
                 type="tel"
                 value={phoneNumber}
                 onChange={(e) => setPhoneNumber(e.target.value)}
-                placeholder="0712345678"
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 focus:border-zinc-500 focus:outline-none"
+                placeholder="+1 555 019 2834"
+                className="w-full rounded-lg border border-white/[0.1] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 focus:border-zinc-400 focus:outline-none"
               />
             </div>
           )}
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300" htmlFor="auth-password">
+            <label
+              className="mb-1.5 block text-xs font-medium text-zinc-300"
+              htmlFor="auth-password"
+            >
               Password (minimum 8 characters)
             </label>
             <input
@@ -169,7 +176,7 @@ export function CustomerAuthModal({
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="••••••••"
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 focus:border-zinc-500 focus:outline-none"
+              className="w-full rounded-lg border border-white/[0.1] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 focus:border-zinc-400 focus:outline-none"
             />
           </div>
 
@@ -178,11 +185,7 @@ export function CustomerAuthModal({
             disabled={loading}
             className="mt-2 min-h-[44px] w-full rounded-lg bg-zinc-100 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-white disabled:opacity-50"
           >
-            {loading
-              ? 'Processing...'
-              : mode === 'login'
-                ? 'Sign In'
-                : 'Create Account'}
+            {loading ? 'Processing...' : mode === 'login' ? 'Sign In' : 'Create Account'}
           </button>
         </form>
       </div>

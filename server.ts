@@ -36,12 +36,25 @@ import {
   verifyCloudflareManagementIntegration,
   verifyEnvPasscode,
 } from './server/adminAuth.ts';
+import {
+  convertKshToUsdString,
+  createPayPalOrder,
+  getPayPalAccessToken,
+  getPayPalConfig,
+  getPaystackInitializeChannels,
+  getPaystackKeyMode,
+  inspectPaymentCapabilities,
+  isPaystackChannel,
+  verifyAndCapturePayPalOrder,
+  verifyPayPalWebhookSignature,
+} from './server/payments.ts';
 import type {
   AdminCustomerSummary,
   Announcement,
   EditionKey,
   GameCategory,
   GameProduct,
+  PaymentChannel,
 } from './src/types.ts';
 
 interface AuthenticatedRequest extends Request {
@@ -263,21 +276,37 @@ async function startServer() {
       try {
         const event = JSON.parse(rawBody) as {
           event?: string;
-          data?: { reference?: string; status?: string; amount?: number; currency?: string };
+          data?: {
+            id?: number | string;
+            reference?: string;
+            status?: string;
+            amount?: number;
+            currency?: string;
+            channel?: string;
+          };
         };
 
         if (event.event === 'charge.success' && event.data?.reference) {
           const db = readDb();
+          const txId = event.data.id !== undefined ? String(event.data.id) : undefined;
+          const duplicateTxOrder = txId
+            ? db.orders.find(
+                (o) => o.processorTransactionId === txId && o.reference !== event.data?.reference
+              )
+            : null;
           const order = db.orders.find((o) => o.reference === event.data?.reference);
           if (
             order &&
+            !duplicateTxOrder &&
             order.status !== 'paid' &&
             event.data.currency === 'KES' &&
             Number(event.data.amount || 0) >= order.amountKsh * 100
           ) {
             const now = new Date().toISOString();
             order.status = 'paid';
-            order.paystackStatusText = 'Verified via Paystack webhook';
+            order.processor = 'paystack';
+            if (txId) order.processorTransactionId = txId;
+            order.paystackStatusText = 'Verified via signed Paystack webhook';
             order.paidAt = now;
 
             const existingEntitlement = db.library.find(
@@ -312,17 +341,122 @@ async function startServer() {
   // Standard JSON parser for API endpoints
   app.use(express.json({ limit: '10mb' }));
 
+  // PayPal Webhook Verification (verifies signature via official PayPal API)
+  app.post('/api/payments/paypal/webhook', async (req: Request, res: Response) => {
+    const event = req.body as {
+      event_type?: string;
+      resource?: {
+        id?: string;
+        status?: string;
+        custom_id?: string;
+        amount?: { currency_code?: string; value?: string };
+        supplementary_data?: { related_ids?: { order_id?: string } };
+      };
+    };
+
+    const sigRes = await verifyPayPalWebhookSignature({
+      env: process.env,
+      headers: {
+        authAlgo: String(req.headers['paypal-auth-algo'] || ''),
+        certUrl: String(req.headers['paypal-cert-url'] || ''),
+        transmissionId: String(req.headers['paypal-transmission-id'] || ''),
+        transmissionSig: String(req.headers['paypal-transmission-sig'] || ''),
+        transmissionTime: String(req.headers['paypal-transmission-time'] || ''),
+      },
+      webhookEvent: event,
+    });
+
+    if (!sigRes.ok) {
+      res.status(401).json({ error: sigRes.error || 'Invalid PayPal webhook signature.' });
+      return;
+    }
+
+    if (event?.event_type === 'PAYMENT.CAPTURE.COMPLETED' && event.resource) {
+      const capture = event.resource;
+      const captureId = String(capture.id || '').trim();
+      const paypalOrderId = String(capture.supplementary_data?.related_ids?.order_id || '').trim();
+      const reference = String(capture.custom_id || '').trim();
+      const db = readDb();
+      const order = db.orders.find(
+        (o) =>
+          o.channel === 'paypal' &&
+          ((reference && o.reference === reference) ||
+            (paypalOrderId && o.processorOrderId === paypalOrderId))
+      );
+
+      const duplicateCapture = captureId
+        ? db.orders.find((o) => o.processorTransactionId === captureId && o.id !== order?.id)
+        : null;
+
+      if (
+        order &&
+        !duplicateCapture &&
+        order.status !== 'paid' &&
+        capture.status === 'COMPLETED' &&
+        capture.amount?.currency_code === 'USD' &&
+        Math.round(Number(capture.amount?.value || 0) * 100) >=
+          Math.round(Number(order.settlementAmount || '0') * 100)
+      ) {
+        const now = new Date().toISOString();
+        order.status = 'paid';
+        order.processor = 'paypal';
+        if (captureId) order.processorTransactionId = captureId;
+        order.paystackStatusText = 'Verified via PayPal webhook API';
+        order.paidAt = now;
+
+        const existingEntitlement = db.library.find(
+          (item) =>
+            item.userId === order.userId &&
+            item.gameId === order.gameId &&
+            item.editionId === order.editionId
+        );
+        if (!existingEntitlement) {
+          const game = db.games.find((g) => g.id === order.gameId);
+          const edition = game?.editions.find((e) => e.id === order.editionId);
+          db.library.push({
+            id: crypto.randomUUID(),
+            userId: order.userId,
+            gameId: order.gameId,
+            editionId: order.editionId,
+            orderId: order.id,
+            grantedAt: now,
+            installedVersion: edition?.version || '1.0.0',
+          });
+        }
+        writeDb(db);
+      }
+    }
+
+    res.json({ received: true });
+  });
+
   // Health & configuration status (boolean flags only; never expose credentials)
   app.get('/api/health', (_req, res) => {
-    const paystackConfigured = Boolean(process.env.PAYSTACK_SECRET_KEY?.trim());
+    const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
+    const paystackConfigured = Boolean(paystackSecret);
+    const paystackMode = getPaystackKeyMode(paystackSecret);
+    const paypalCfg = getPayPalConfig(process.env);
     const r2Configured = getR2ConfigStatus().connected;
+    const supportEmail = process.env.SUPPORT_EMAIL?.trim() || null;
     res.json({
       ok: true,
       store: 'SAMCORP GAME STORE',
+      company: 'SAMCORP Interactive',
+      merchantCountry: 'KE',
+      supportEmail,
       paystackConfigured,
+      paystackMode,
+      paypalConfigured: paypalCfg.mode !== 'unconfigured',
+      paypalMode: paypalCfg.mode,
       r2Configured,
-      mode: paystackConfigured ? 'paystack-live-or-test-key-set' : 'demonstration-unconfigured',
+      mode: paystackConfigured ? `paystack-${paystackMode}` : 'demonstration-unconfigured',
     });
+  });
+
+  // Live server-verified payment capabilities (merchant approvals, currencies, fees, missing env vars)
+  app.get('/api/payments/capabilities', async (req, res) => {
+    const capabilities = await inspectPaymentCapabilities(process.env, req.get('host'));
+    res.json(capabilities);
   });
 
   // Public Catalog
@@ -578,13 +712,21 @@ async function startServer() {
     res.status(201).json({ ticket });
   });
 
-  // Paystack Payment Initialization (M-Pesa or Visa/Mastercard) — NEVER simulates payment
+  // Paystack Payment Initialization (M-Pesa, Cards, Google Pay, Apple Pay) — NEVER simulates payment
   app.post('/api/payments/paystack/initialize', requireCustomer, async (req: AuthenticatedRequest, res) => {
     const userId = req.auth!.sub;
     const gameId = String(req.body?.gameId || '');
     const editionId = String(req.body?.editionId || '') as EditionKey;
-    const channel: 'mpesa' | 'card' = req.body?.channel === 'mpesa' ? 'mpesa' : 'card';
+    const rawChannel = String(req.body?.channel || 'card').trim();
+    if (!isPaystackChannel(rawChannel)) {
+      res.status(400).json({ error: 'Unsupported Paystack payment channel.' });
+      return;
+    }
+    const channel = rawChannel;
     const rawPhone = String(req.body?.mpesaPhone || '').trim();
+    const idempotencyKey =
+      String(req.get('idempotency-key') || req.body?.idempotencyKey || '').trim().slice(0, 128) ||
+      undefined;
 
     const db = readDb();
     const user = db.users.find((u) => u.id === userId);
@@ -607,20 +749,79 @@ async function startServer() {
     const alreadyOwned = db.library.some(
       (item) => item.userId === userId && item.gameId === gameId && item.editionId === editionId
     );
-    if (alreadyOwned) {
+    const existingPaidOrder = db.orders.find(
+      (o) =>
+        o.userId === userId &&
+        o.gameId === gameId &&
+        o.editionId === editionId &&
+        o.status === 'paid'
+    );
+    if (alreadyOwned || existingPaidOrder) {
+      if (existingPaidOrder && !alreadyOwned) {
+        db.library.push({
+          id: crypto.randomUUID(),
+          userId,
+          gameId,
+          editionId,
+          orderId: existingPaidOrder.id,
+          grantedAt: existingPaidOrder.paidAt || new Date().toISOString(),
+          installedVersion: edition.version || '1.0.0',
+        });
+        writeDb(db);
+      }
       res.status(409).json({ error: 'You already own this edition in your Library.' });
       return;
     }
 
     if (channel === 'mpesa' && !/^(?:\+?254|0)[17]\d{8}$/.test(rawPhone.replace(/\s+/g, ''))) {
       res.status(400).json({
-        error: 'Enter a valid Kenyan Safaricom/Airtel M-Pesa phone number (e.g. 0712345678 or 254712345678).',
+        error: 'Enter a valid mobile money phone number in international format.',
       });
       return;
     }
 
-    const reference = `SC-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    // Deduplicate identical idempotency key or active recent pending order
+    if (idempotencyKey) {
+      const byKey = db.orders.find(
+        (o) => o.userId === userId && o.idempotencyKey === idempotencyKey
+      );
+      if (byKey && byKey.status === 'pending' && byKey.authorizationUrl) {
+        res.json({
+          configured: true,
+          reused: true,
+          authorizationUrl: byKey.authorizationUrl,
+          reference: byKey.reference,
+          order: byKey,
+        });
+        return;
+      }
+    }
+
+    const cutoffMs = Date.now() - 10 * 60 * 1000;
+    const recentPending = db.orders.find(
+      (o) =>
+        o.userId === userId &&
+        o.gameId === gameId &&
+        o.editionId === editionId &&
+        o.channel === channel &&
+        o.status === 'pending' &&
+        Boolean(o.authorizationUrl) &&
+        new Date(o.createdAt).getTime() >= cutoffMs &&
+        (channel !== 'mpesa' || o.mpesaPhone === rawPhone)
+    );
+    if (recentPending && recentPending.authorizationUrl) {
+      res.json({
+        configured: true,
+        reused: true,
+        authorizationUrl: recentPending.authorizationUrl,
+        reference: recentPending.reference,
+        order: recentPending,
+      });
+      return;
+    }
+
     const secretKey = process.env.PAYSTACK_SECRET_KEY?.trim();
+    const reference = `SC-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
     // If Paystack credentials are not yet configured, record attempt cleanly and reject without faking success
     if (!secretKey) {
@@ -636,7 +837,11 @@ async function startServer() {
         editionLabel: edition.label,
         amountKsh: edition.priceKsh,
         currency: 'KES' as const,
-        channel,
+        channel: channel as PaymentChannel,
+        processor: 'paystack' as const,
+        settlementCurrency: 'KES' as const,
+        settlementAmount: String(edition.priceKsh),
+        idempotencyKey,
         mpesaPhone: channel === 'mpesa' ? rawPhone : undefined,
         status: 'unconfigured' as const,
         paystackStatusText: 'Awaiting server PAYSTACK_SECRET_KEY configuration (simulated payments disabled)',
@@ -655,6 +860,18 @@ async function startServer() {
       return;
     }
 
+    const capabilities = await inspectPaymentCapabilities(process.env, req.get('host'));
+    const methodCap = capabilities.methods.find((m) => m.id === channel);
+    if (!methodCap || !methodCap.enabled) {
+      res.status(403).json({
+        configured: capabilities.paystackConfigured,
+        error:
+          methodCap?.reason ||
+          `${channel} is not enabled or approved on the Paystack merchant account yet.`,
+      });
+      return;
+    }
+
     const appUrl = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
 
     try {
@@ -662,6 +879,7 @@ async function startServer() {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${secretKey}`,
+          Accept: 'application/json',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -669,13 +887,14 @@ async function startServer() {
           amount: edition.priceKsh * 100,
           currency: 'KES',
           reference,
-          channels: channel === 'mpesa' ? ['mobile_money'] : ['card'],
+          channels: getPaystackInitializeChannels(channel),
           callback_url: `${appUrl}/?verify_ref=${encodeURIComponent(reference)}`,
           metadata: {
             customerName: user.fullName,
             userId: user.id,
             gameId: game.id,
             editionId: edition.id,
+            requestedChannel: channel,
             mpesaPhone: channel === 'mpesa' ? rawPhone : undefined,
           },
         }),
@@ -707,10 +926,15 @@ async function startServer() {
         editionLabel: edition.label,
         amountKsh: edition.priceKsh,
         currency: 'KES' as const,
-        channel,
+        channel: channel as PaymentChannel,
+        processor: 'paystack' as const,
+        settlementCurrency: 'KES' as const,
+        settlementAmount: String(edition.priceKsh),
+        authorizationUrl: paystackData.data.authorization_url,
+        idempotencyKey,
         mpesaPhone: channel === 'mpesa' ? rawPhone : undefined,
         status: 'pending' as const,
-        paystackStatusText: 'Initialized via Paystack API — awaiting confirmation',
+        paystackStatusText: `Initialized via Paystack (${capabilities.paystackMode} mode) — awaiting confirmation`,
         createdAt: new Date().toISOString(),
         paidAt: null,
       };
@@ -762,6 +986,7 @@ async function startServer() {
         {
           headers: {
             Authorization: `Bearer ${secretKey}`,
+            Accept: 'application/json',
           },
         }
       );
@@ -769,7 +994,15 @@ async function startServer() {
       const payload = (await verifyRes.json()) as {
         status?: boolean;
         message?: string;
-        data?: { status?: string; amount?: number; currency?: string; gateway_response?: string };
+        data?: {
+          id?: number | string;
+          reference?: string;
+          status?: string;
+          amount?: number;
+          currency?: string;
+          channel?: string;
+          gateway_response?: string;
+        };
       };
 
       if (!verifyRes.ok || !payload.status || !payload.data) {
@@ -780,9 +1013,19 @@ async function startServer() {
         return;
       }
 
+      const txId = payload.data.id !== undefined ? String(payload.data.id) : undefined;
+      if (txId && db.orders.some((o) => o.processorTransactionId === txId && o.id !== order.id)) {
+        res.status(409).json({
+          verified: false,
+          error: 'Duplicate Paystack transaction ID rejected.',
+        });
+        return;
+      }
+
       const confirmed =
         payload.data.status === 'success' &&
         payload.data.currency === 'KES' &&
+        (!payload.data.reference || payload.data.reference === order.reference) &&
         Number(payload.data.amount || 0) >= order.amountKsh * 100;
 
       if (!confirmed) {
@@ -799,7 +1042,9 @@ async function startServer() {
 
       const now = new Date().toISOString();
       order.status = 'paid';
-      order.paystackStatusText = 'Verified on server via Paystack API';
+      order.processor = 'paystack';
+      if (txId) order.processorTransactionId = txId;
+      order.paystackStatusText = `Verified on server via Paystack API (${payload.data.channel || order.channel})`;
       order.paidAt = now;
 
       const game = db.games.find((g) => g.id === order.gameId);
@@ -828,6 +1073,278 @@ async function startServer() {
     } catch {
       res.status(502).json({ verified: false, error: 'Paystack verification request failed.' });
     }
+  });
+
+  // Official PayPal Orders v2 Initialization (converts KES -> USD server-side)
+  app.post('/api/payments/paypal/initialize', requireCustomer, async (req: AuthenticatedRequest, res) => {
+    const userId = req.auth!.sub;
+    const gameId = String(req.body?.gameId || '');
+    const editionId = String(req.body?.editionId || '') as EditionKey;
+    const idempotencyKey =
+      String(req.get('idempotency-key') || req.body?.idempotencyKey || '').trim().slice(0, 128) ||
+      undefined;
+
+    const db = readDb();
+    const user = db.users.find((u) => u.id === userId);
+    const game = db.games.find((g) => g.id === gameId);
+    const edition = game?.editions.find((e) => e.id === editionId);
+
+    if (!user || !game || !edition) {
+      res.status(404).json({ error: 'Game edition or customer account not found.' });
+      return;
+    }
+    if (edition.availability !== 'available') {
+      res.status(400).json({ error: `${edition.label} is marked Coming Soon and is not yet available.` });
+      return;
+    }
+    if (edition.priceKsh <= 0) {
+      res.status(400).json({ error: 'Free editions do not require payment. Download directly.' });
+      return;
+    }
+
+    const alreadyOwned = db.library.some(
+      (item) => item.userId === userId && item.gameId === gameId && item.editionId === editionId
+    );
+    const existingPaidOrder = db.orders.find(
+      (o) =>
+        o.userId === userId &&
+        o.gameId === gameId &&
+        o.editionId === editionId &&
+        o.status === 'paid'
+    );
+    if (alreadyOwned || existingPaidOrder) {
+      if (existingPaidOrder && !alreadyOwned) {
+        db.library.push({
+          id: crypto.randomUUID(),
+          userId,
+          gameId,
+          editionId,
+          orderId: existingPaidOrder.id,
+          grantedAt: existingPaidOrder.paidAt || new Date().toISOString(),
+          installedVersion: edition.version || '1.0.0',
+        });
+        writeDb(db);
+      }
+      res.status(409).json({ error: 'You already own this edition in your Library.' });
+      return;
+    }
+
+    if (idempotencyKey) {
+      const byKey = db.orders.find(
+        (o) => o.userId === userId && o.idempotencyKey === idempotencyKey && o.channel === 'paypal'
+      );
+      if (byKey && byKey.status === 'pending' && byKey.authorizationUrl && byKey.processorOrderId) {
+        res.json({
+          configured: true,
+          reused: true,
+          reference: byKey.reference,
+          paypalOrderId: byKey.processorOrderId,
+          approvalUrl: byKey.authorizationUrl,
+          settlementCurrency: byKey.settlementCurrency || 'USD',
+          settlementAmount: byKey.settlementAmount,
+          order: byKey,
+        });
+        return;
+      }
+    }
+
+    const cutoffMs = Date.now() - 10 * 60 * 1000;
+    const recentPending = db.orders.find(
+      (o) =>
+        o.userId === userId &&
+        o.gameId === gameId &&
+        o.editionId === editionId &&
+        o.channel === 'paypal' &&
+        o.status === 'pending' &&
+        Boolean(o.authorizationUrl) &&
+        Boolean(o.processorOrderId) &&
+        new Date(o.createdAt).getTime() >= cutoffMs
+    );
+    if (recentPending && recentPending.authorizationUrl && recentPending.processorOrderId) {
+      res.json({
+        configured: true,
+        reused: true,
+        reference: recentPending.reference,
+        paypalOrderId: recentPending.processorOrderId,
+        approvalUrl: recentPending.authorizationUrl,
+        settlementCurrency: recentPending.settlementCurrency || 'USD',
+        settlementAmount: recentPending.settlementAmount,
+        order: recentPending,
+      });
+      return;
+    }
+
+    const tokenRes = await getPayPalAccessToken(process.env);
+    if (!tokenRes.ok) {
+      res.status(tokenRes.status).json({ configured: false, error: tokenRes.error });
+      return;
+    }
+
+    const reference = `SC-PP-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const amountUsd = convertKshToUsdString(edition.priceKsh, tokenRes.kesPerUsd);
+    const appUrl = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+
+    const created = await createPayPalOrder({
+      accessToken: tokenRes.accessToken,
+      baseUrl: tokenRes.baseUrl,
+      reference,
+      amountUsd,
+      gameTitle: game.title,
+      editionLabel: edition.label,
+      returnUrl: `${appUrl}/?paypal_ref=${encodeURIComponent(reference)}`,
+      cancelUrl: `${appUrl}/?paypal_cancelled=${encodeURIComponent(reference)}`,
+    });
+
+    if (!created.ok) {
+      res.status(502).json({ configured: true, error: created.error });
+      return;
+    }
+
+    const order = {
+      id: crypto.randomUUID(),
+      reference,
+      userId: user.id,
+      customerEmail: user.email,
+      customerName: user.fullName,
+      gameId: game.id,
+      gameTitle: game.title,
+      editionId: edition.id,
+      editionLabel: edition.label,
+      amountKsh: edition.priceKsh,
+      currency: 'KES' as const,
+      channel: 'paypal' as const,
+      processor: 'paypal' as const,
+      processorOrderId: created.paypalOrderId,
+      settlementCurrency: 'USD' as const,
+      settlementAmount: amountUsd,
+      authorizationUrl: created.approvalUrl,
+      idempotencyKey,
+      status: 'pending' as const,
+      paystackStatusText: `Initialized via PayPal (${tokenRes.mode}) — $${amountUsd} USD awaiting buyer approval`,
+      createdAt: new Date().toISOString(),
+      paidAt: null,
+    };
+    db.orders.unshift(order);
+    writeDb(db);
+
+    res.json({
+      configured: true,
+      reference,
+      paypalOrderId: created.paypalOrderId,
+      approvalUrl: created.approvalUrl,
+      settlementCurrency: 'USD',
+      settlementAmount: amountUsd,
+      order,
+    });
+  });
+
+  // Server-side PayPal Order Capture & Verification
+  async function handlePayPalVerifyOrCapture(req: AuthenticatedRequest, res: Response, reference: string) {
+    const userId = req.auth!.sub;
+    const db = readDb();
+    const order = db.orders.find(
+      (o) =>
+        o.userId === userId &&
+        o.channel === 'paypal' &&
+        (o.reference === reference || o.processorOrderId === reference)
+    );
+    if (!order) {
+      res.status(404).json({ verified: false, error: 'PayPal order reference not found for your account.' });
+      return;
+    }
+
+    if (order.status === 'paid') {
+      res.json({ verified: true, order });
+      return;
+    }
+    if (!order.processorOrderId) {
+      res.status(400).json({ verified: false, error: 'Order has no PayPal order ID.' });
+      return;
+    }
+
+    const tokenRes = await getPayPalAccessToken(process.env);
+    if (!tokenRes.ok) {
+      res.status(tokenRes.status).json({ verified: false, error: tokenRes.error });
+      return;
+    }
+
+    const expectedUsd =
+      order.settlementAmount || convertKshToUsdString(order.amountKsh, tokenRes.kesPerUsd);
+    const result = await verifyAndCapturePayPalOrder({
+      accessToken: tokenRes.accessToken,
+      baseUrl: tokenRes.baseUrl,
+      paypalOrderId: order.processorOrderId,
+      expectedReference: order.reference,
+      expectedAmountUsd: expectedUsd,
+    });
+
+    if (!result.verified) {
+      if (result.terminalFailure) order.status = 'failed';
+      order.paystackStatusText = `PayPal status: ${result.orderStatus} (${result.failureReason || 'unverified'})`;
+      writeDb(db);
+      res.status(402).json({
+        verified: false,
+        order,
+        error: result.failureReason || 'PayPal payment has not been completed yet. Downloads remain locked.',
+      });
+      return;
+    }
+
+    if (
+      result.captureId &&
+      db.orders.some((o) => o.processorTransactionId === result.captureId && o.id !== order.id)
+    ) {
+      res.status(409).json({
+        verified: false,
+        error: 'Duplicate PayPal capture ID rejected.',
+      });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    order.status = 'paid';
+    order.processor = 'paypal';
+    if (result.captureId) order.processorTransactionId = result.captureId;
+    order.paystackStatusText = `Verified & captured via PayPal API ($${result.value || expectedUsd} ${result.currency || 'USD'})`;
+    order.paidAt = now;
+
+    const game = db.games.find((g) => g.id === order.gameId);
+    const edition = game?.editions.find((e) => e.id === order.editionId);
+    if (
+      !db.library.some(
+        (item) =>
+          item.userId === userId &&
+          item.gameId === order.gameId &&
+          item.editionId === order.editionId
+      )
+    ) {
+      db.library.push({
+        id: crypto.randomUUID(),
+        userId,
+        gameId: order.gameId,
+        editionId: order.editionId,
+        orderId: order.id,
+        grantedAt: now,
+        installedVersion: edition?.version || '1.0.0',
+      });
+    }
+
+    writeDb(db);
+    res.json({ verified: true, order });
+  }
+
+  app.post('/api/payments/paypal/capture', requireCustomer, async (req: AuthenticatedRequest, res) => {
+    const reference = String(req.body?.reference || req.body?.paypalOrderId || '').trim();
+    if (!reference) {
+      res.status(400).json({ verified: false, error: 'PayPal order reference is required.' });
+      return;
+    }
+    await handlePayPalVerifyOrCapture(req, res, reference);
+  });
+
+  app.get('/api/payments/paypal/verify/:reference', requireCustomer, async (req: AuthenticatedRequest, res) => {
+    const reference = String(req.params.reference || '').trim();
+    await handlePayPalVerifyOrCapture(req, res, reference);
   });
 
   // Request Temporary Signed Download Link (Free demo = no payment; Paid = verified purchase required)
@@ -1002,7 +1519,7 @@ async function startServer() {
       `Edition:     ${edition.label} (${edition.platform} / ${edition.tier})`,
       `Version:     ${edition.version}`,
       `Size Target: ${edition.fileSizeLabel}`,
-      `Price Tier:  ${edition.priceKsh === 0 ? 'FREE DEMO' : `KSh ${edition.priceKsh}`}`,
+      `Price Tier:  ${edition.priceKsh === 0 ? 'FREE DEMO' : `$${(edition.priceKsh / 129).toFixed(2)} USD`}`,
       `Checksum:    ${edition.checksumSha256 || 'Pending real build upload'}`,
       `Issued At:   ${new Date().toISOString()}`,
       '',
