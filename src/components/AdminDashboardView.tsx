@@ -34,11 +34,24 @@ import {
 import { formatUsdPrice } from '../lib/currency';
 import type {
   Announcement,
+  AppCategory,
+  CatalogCategory,
   EditionKey,
   GameCategory,
   GameProduct,
   PaymentCapabilitiesResponse,
+  StoreChannel,
 } from '../types';
+import type { StoreMode } from './StoreSwitcher';
+
+const GAME_CATEGORIES: GameCategory[] = ['Racing', 'Action', 'Tactical', 'Simulation'];
+const APP_CATEGORIES: AppCategory[] = [
+  'Productivity',
+  'Utilities',
+  'Developer Tools',
+  'Media & Audio',
+  'System Security',
+];
 
 const EDITION_BUILD_META: Record<
   EditionKey,
@@ -136,15 +149,18 @@ function assignEditionForDroppedFile(
 
 interface AdminDashboardViewProps {
   adminToken: string | null;
+  activeStore?: StoreMode;
   onAdminAuthenticated: (token: string) => void;
   onAdminLogout: () => void;
   onCatalogMutated: () => void;
 }
 
 type AdminTab = 'catalog' | 'orders' | 'announcements' | 'tickets';
+type AdminStoreFilter = 'all' | StoreChannel;
 
 export function AdminDashboardView({
   adminToken,
+  activeStore = 'games',
   onAdminAuthenticated,
   onAdminLogout,
   onCatalogMutated,
@@ -156,26 +172,37 @@ export function AdminDashboardView({
 
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [tab, setTab] = useState<AdminTab>('catalog');
+  const [storeFilter, setStoreFilter] = useState<AdminStoreFilter>(() =>
+    activeStore === 'apps' ? 'apps' : 'all'
+  );
   const [selectedGameId, setSelectedGameId] = useState<string>('');
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Add Game Form State
+  // Add Game / App Form State
   const [showAddGame, setShowAddGame] = useState(false);
+  const [newStoreChannel, setNewStoreChannel] = useState<StoreChannel>(() =>
+    activeStore === 'apps' ? 'apps' : 'games'
+  );
   const [newTitle, setNewTitle] = useState('');
   const [newSubtitle, setNewSubtitle] = useState('');
   const [newDev, setNewDev] = useState('SAMCORP Interactive');
-  const [newCat, setNewCat] = useState<GameCategory>('Action');
+  const [newCat, setNewCat] = useState<CatalogCategory>(() =>
+    activeStore === 'apps' ? 'Productivity' : 'Action'
+  );
   const [newPrice, setNewPrice] = useState(200);
   const [newDesc, setNewDesc] = useState('');
   const [newCover, setNewCover] = useState('');
 
-  // Edit Selected Game State
+  // Edit Selected Catalog Item State
+  const [editStoreChannel, setEditStoreChannel] = useState<StoreChannel>('games');
   const [editTitle, setEditTitle] = useState('');
+  const [editSubtitle, setEditSubtitle] = useState('');
   const [editDeveloper, setEditDeveloper] = useState('');
-  const [editCategory, setEditCategory] = useState<GameCategory>('Racing');
+  const [editCategory, setEditCategory] = useState<CatalogCategory>('Racing');
   const [editShortDesc, setEditShortDesc] = useState('');
   const [editFullDesc, setEditFullDesc] = useState('');
+  const [editCoverImage, setEditCoverImage] = useState('');
   const [editVideoUrl, setEditVideoUrl] = useState('');
   const [editScreenshotsText, setEditScreenshotsText] = useState('');
   const [editionDrafts, setEditionDrafts] = useState<
@@ -247,7 +274,11 @@ export function AdminDashboardView({
       setOverview(data);
       if (caps) setPaymentCapabilities(caps);
       if (data.games.length > 0 && !selectedGameId) {
-        syncEditorWithGame(data.games[0], preserveActiveUploads);
+        const preferredFirst =
+          storeFilter === 'all'
+            ? data.games[0]
+            : data.games.find((g) => (g.storeChannel || 'games') === storeFilter) || data.games[0];
+        syncEditorWithGame(preferredFirst, preserveActiveUploads);
       } else if (selectedGameId) {
         const found = data.games.find((g) => g.id === selectedGameId) || data.games[0];
         if (found) syncEditorWithGame(found, preserveActiveUploads);
@@ -266,11 +297,14 @@ export function AdminDashboardView({
   function syncEditorWithGame(game: GameProduct, preserveActiveUploads = false) {
     const isSwitchingGame = selectedGameId !== '' && selectedGameId !== game.id;
     setSelectedGameId(game.id);
+    setEditStoreChannel(game.storeChannel === 'apps' ? 'apps' : 'games');
     setEditTitle(game.title);
+    setEditSubtitle(game.subtitle);
     setEditDeveloper(game.developer);
     setEditCategory(game.category);
     setEditShortDesc(game.shortDescription);
     setEditFullDesc(game.fullDescription);
+    setEditCoverImage(game.coverImage.startsWith('svg:') ? '' : game.coverImage);
     setEditVideoUrl(game.videoUrl || '');
     setEditScreenshotsText(game.screenshots.join('\n'));
     const drafts: Record<
@@ -401,8 +435,13 @@ export function AdminDashboardView({
     setFeedback(null);
     try {
       const res = await api.createGame(adminToken, {
+        storeChannel: newStoreChannel,
         title: newTitle,
-        subtitle: newSubtitle || 'Digital PC & Mobile Edition',
+        subtitle:
+          newSubtitle ||
+          (newStoreChannel === 'apps'
+            ? 'Android & Windows Application'
+            : 'Digital PC & Mobile Edition'),
         developer: newDev,
         category: newCat,
         shortDescription: newDesc,
@@ -415,12 +454,17 @@ export function AdminDashboardView({
       setNewDesc('');
       setNewCover('');
       setShowAddGame(false);
+      if (storeFilter !== 'all' && storeFilter !== newStoreChannel) {
+        setStoreFilter(newStoreChannel);
+      }
       await loadOverview(adminToken);
       syncEditorWithGame(res.game);
       onCatalogMutated();
-      setFeedback(`Added "${res.game.title}" to the store catalog.`);
+      setFeedback(
+        `Added "${res.game.title}" to the ${newStoreChannel === 'apps' ? 'SAMCORP App Store' : 'SAMCORP Game Store'} catalog.`
+      );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not create game.');
+      setErrorMsg(err instanceof Error ? err.message : 'Could not create catalog entry.');
     }
   }
 
@@ -436,11 +480,14 @@ export function AdminDashboardView({
         .filter(Boolean);
 
       const payload: Record<string, unknown> = {
+        storeChannel: editStoreChannel,
         title: editTitle,
+        subtitle: editSubtitle,
         developer: editDeveloper,
         category: editCategory,
         shortDescription: editShortDesc,
         fullDescription: editFullDesc,
+        coverImage: editCoverImage,
         videoUrl: editVideoUrl,
         screenshots,
       };
@@ -458,9 +505,9 @@ export function AdminDashboardView({
       setUpdateNoteSummary('');
       await loadOverview(adminToken);
       onCatalogMutated();
-      setFeedback('Game catalog metadata and media saved.');
+      setFeedback('Catalog metadata and media saved.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to update game.');
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update catalog item.');
     }
   }
 
@@ -1031,7 +1078,29 @@ export function AdminDashboardView({
     );
   }
 
+  const gameStoreItems = overview?.games.filter((g) => (g.storeChannel || 'games') === 'games') || [];
+  const appStoreItems = overview?.games.filter((g) => g.storeChannel === 'apps') || [];
+  const filteredCatalogGames =
+    storeFilter === 'all'
+      ? overview?.games || []
+      : storeFilter === 'apps'
+        ? appStoreItems
+        : gameStoreItems;
   const selectedGame = overview?.games.find((g) => g.id === selectedGameId) || null;
+
+  function handleStoreFilterChange(nextFilter: AdminStoreFilter) {
+    setStoreFilter(nextFilter);
+    if (!overview) return;
+    const nextList =
+      nextFilter === 'all'
+        ? overview.games
+        : nextFilter === 'apps'
+          ? appStoreItems
+          : gameStoreItems;
+    if (nextList.length > 0 && !nextList.some((g) => g.id === selectedGameId)) {
+      syncEditorWithGame(nextList[0]);
+    }
+  }
 
   return (
     <div className="mx-auto max-w-6xl space-y-8 px-4 py-8 pb-20 sm:px-6">
@@ -1042,8 +1111,8 @@ export function AdminDashboardView({
             SAMCORP Admin Console
           </h1>
           <p className="mt-1 text-xs text-zinc-400">
-            Manage catalog games, pricing, private Windows/Android builds, versions, orders, and
-            announcements.
+            Manage Game Store and App Store listings, pricing, private Windows/Android builds,
+            versions, orders, and announcements.
           </p>
         </div>
 
@@ -1073,9 +1142,12 @@ export function AdminDashboardView({
       {overview && (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           <div className="samcorp-surface rounded-xl p-4">
-            <div className="text-[11px] text-zinc-400">Catalog Titles</div>
+            <div className="text-[11px] text-zinc-400">Catalog Titles (Games / Apps)</div>
             <div className="mt-1 font-mono text-xl font-semibold text-white tabular-nums">
-              {overview.games.length}
+              {overview.games.length}{' '}
+              <span className="text-xs font-normal text-zinc-400">
+                ({gameStoreItems.length}G · {appStoreItems.length}A)
+              </span>
             </div>
           </div>
           <div className="samcorp-surface rounded-xl p-4">
@@ -1341,7 +1413,7 @@ export function AdminDashboardView({
       <div className="flex flex-wrap gap-1.5 rounded-lg border border-zinc-800 bg-[#121216] p-1">
         {(
           [
-            { id: 'catalog', label: 'Games & Builds', icon: Gamepad2 },
+            { id: 'catalog', label: 'Catalog & Builds', icon: Gamepad2 },
             { id: 'orders', label: 'Orders & Customers', icon: ShoppingBag },
             { id: 'announcements', label: 'Announcements', icon: Megaphone },
             { id: 'tickets', label: 'Support Tickets', icon: LifeBuoy },
@@ -1382,16 +1454,59 @@ export function AdminDashboardView({
       {tab === 'catalog' && overview && (
         <div className="space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 className="font-display text-lg font-semibold text-zinc-100">
-              Catalog Titles ({overview.games.length})
-            </h2>
+            <div className="flex flex-wrap items-center gap-3">
+              <h2 className="font-display text-lg font-semibold text-zinc-100">
+                Catalog Titles ({filteredCatalogGames.length})
+              </h2>
+
+              <div
+                className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-[#121216] p-1"
+                role="group"
+                aria-label="Filter catalog by store"
+              >
+                {(
+                  [
+                    { id: 'all', label: `All (${overview.games.length})` },
+                    { id: 'games', label: `Game Store (${gameStoreItems.length})` },
+                    { id: 'apps', label: `App Store (${appStoreItems.length})` },
+                  ] as const
+                ).map((scope) => (
+                  <button
+                    key={scope.id}
+                    type="button"
+                    onClick={() => handleStoreFilterChange(scope.id)}
+                    className={`min-h-[32px] rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                      storeFilter === scope.id
+                        ? 'bg-zinc-100 text-zinc-950 font-semibold'
+                        : 'text-zinc-400 hover:text-zinc-100'
+                    }`}
+                  >
+                    {scope.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <button
               type="button"
-              onClick={() => setShowAddGame((v) => !v)}
-              className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-white"
+              onClick={() => {
+                if (!showAddGame) {
+                  const targetStore: StoreChannel = storeFilter === 'apps' ? 'apps' : 'games';
+                  setNewStoreChannel(targetStore);
+                  setNewCat(targetStore === 'apps' ? 'Productivity' : 'Action');
+                }
+                setShowAddGame((v) => !v);
+              }}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-white whitespace-nowrap"
             >
               <Plus className="h-4 w-4" />
-              {showAddGame ? 'Cancel New Game' : 'Add Game'}
+              {showAddGame
+                ? 'Cancel New Entry'
+                : storeFilter === 'apps'
+                  ? 'Add App'
+                  : storeFilter === 'games'
+                    ? 'Add Game'
+                    : 'Add Game or App'}
             </button>
           </div>
 
@@ -1400,24 +1515,48 @@ export function AdminDashboardView({
               onSubmit={handleAddGame}
               className="grid grid-cols-1 gap-4 rounded-xl border border-zinc-800 bg-[#121216] p-6 sm:grid-cols-2"
             >
-              <div className="sm:col-span-2">
+              <div className="flex flex-wrap items-center justify-between gap-3 sm:col-span-2">
                 <h3 className="font-display text-base font-semibold text-zinc-100">
-                  Add New Game to SAMCORP Store
+                  {newStoreChannel === 'apps'
+                    ? 'Add New Application to SAMCORP APP STORE'
+                    : 'Add New Game to SAMCORP GAME STORE'}
                 </h3>
+                <div className="flex items-center gap-2">
+                  <label htmlFor="new-store-channel" className="text-xs text-zinc-400">
+                    Target Store
+                  </label>
+                  <select
+                    id="new-store-channel"
+                    value={newStoreChannel}
+                    onChange={(e) => {
+                      const nextStore = e.target.value as StoreChannel;
+                      setNewStoreChannel(nextStore);
+                      setNewCat(nextStore === 'apps' ? 'Productivity' : 'Action');
+                    }}
+                    className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-100"
+                  >
+                    <option value="games">Game Store</option>
+                    <option value="apps">App Store</option>
+                  </select>
+                </div>
               </div>
               <input
                 type="text"
                 required
                 value={newTitle}
                 onChange={(e) => setNewTitle(e.target.value)}
-                placeholder="Game Title"
+                placeholder={newStoreChannel === 'apps' ? 'Application Name' : 'Game Title'}
                 className="rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100"
               />
               <input
                 type="text"
                 value={newSubtitle}
                 onChange={(e) => setNewSubtitle(e.target.value)}
-                placeholder="Subtitle"
+                placeholder={
+                  newStoreChannel === 'apps'
+                    ? 'Subtitle (e.g. Windows .zip · Android .apk)'
+                    : 'Subtitle'
+                }
                 className="rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100"
               />
               <input
@@ -1425,19 +1564,20 @@ export function AdminDashboardView({
                 required
                 value={newDev}
                 onChange={(e) => setNewDev(e.target.value)}
-                placeholder="Developer Studio"
+                placeholder={newStoreChannel === 'apps' ? 'Developer / Publisher' : 'Developer Studio'}
                 className="rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100"
               />
               <div className="grid grid-cols-2 gap-3">
                 <select
                   value={newCat}
-                  onChange={(e) => setNewCat(e.target.value as GameCategory)}
+                  onChange={(e) => setNewCat(e.target.value as CatalogCategory)}
                   className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2.5 text-sm text-zinc-100"
                 >
-                  <option value="Racing">Racing</option>
-                  <option value="Action">Action</option>
-                  <option value="Tactical">Tactical</option>
-                  <option value="Simulation">Simulation</option>
+                  {(newStoreChannel === 'apps' ? APP_CATEGORIES : GAME_CATEGORIES).map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
                 </select>
                 <input
                   type="number"
@@ -1460,61 +1600,77 @@ export function AdminDashboardView({
                 required
                 value={newDesc}
                 onChange={(e) => setNewDesc(e.target.value)}
-                placeholder="Game description..."
+                placeholder={
+                  newStoreChannel === 'apps'
+                    ? 'Application description...'
+                    : 'Game description...'
+                }
                 className="sm:col-span-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100"
               />
-              <div className="sm:col-span-2">
+              <div className="flex flex-wrap items-center justify-between gap-3 sm:col-span-2">
+                <span className="text-xs text-zinc-400">
+                  {newStoreChannel === 'apps'
+                    ? 'New App Store entries start as Upcoming until you mark an edition Available or upload a .zip/.apk build.'
+                    : 'New Game Store entries start with Windows Lite & Full enabled.'}
+                </span>
                 <button
                   type="submit"
                   className="min-h-[42px] rounded-lg bg-zinc-100 px-5 py-2 text-xs font-semibold text-zinc-950 hover:bg-white"
                 >
-                  Create Game Entry
+                  {newStoreChannel === 'apps' ? 'Create App Entry' : 'Create Game Entry'}
                 </button>
               </div>
             </form>
           )}
 
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            {/* Game Selector List */}
+            {/* Catalog Selector List */}
             <div className="space-y-2 lg:col-span-4">
-              {overview.games.map((g) => (
-                <div
-                  key={g.id}
-                  className={`flex items-center justify-between gap-2 rounded-xl border p-3.5 transition-colors ${
-                    selectedGameId === g.id
-                      ? 'border-zinc-300 bg-zinc-900'
-                      : 'border-zinc-800 bg-[#121216] hover:border-zinc-700'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => syncEditorWithGame(g)}
-                    className="min-w-0 flex-1 text-left"
-                  >
-                    <div className="truncate font-display text-sm font-semibold text-zinc-100">
-                      {g.title}
-                    </div>
-                    <div className="text-xs text-zinc-400">
-                      {g.developer} · {g.category}
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteGame(g)}
-                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-zinc-500 hover:bg-red-950/50 hover:text-red-300"
-                    title={`Delete ${g.title}`}
-                    aria-label={`Delete ${g.title}`}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+              {filteredCatalogGames.length === 0 ? (
+                <div className="rounded-xl border border-zinc-800 bg-[#121216] p-5 text-xs text-zinc-400">
+                  No catalog entries in this store filter yet. Click the Add button above to create one.
                 </div>
-              ))}
+              ) : (
+                filteredCatalogGames.map((g) => (
+                  <div
+                    key={g.id}
+                    className={`flex items-center justify-between gap-2 rounded-xl border p-3.5 transition-colors ${
+                      selectedGameId === g.id
+                        ? 'border-zinc-300 bg-zinc-900'
+                        : 'border-zinc-800 bg-[#121216] hover:border-zinc-700'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => syncEditorWithGame(g)}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="truncate font-display text-sm font-semibold text-zinc-100">
+                        {g.title}
+                      </div>
+                      <div className="truncate text-xs text-zinc-400">
+                        {g.storeChannel === 'apps' ? 'App Store' : 'Game Store'} · {g.category} ·{' '}
+                        {g.developer}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteGame(g)}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-zinc-500 hover:bg-red-950/50 hover:text-red-300"
+                      title={`Delete ${g.title}`}
+                      aria-label={`Delete ${g.title}`}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                ))
+              )}
             </div>
 
-            {/* Selected Game Editor & Separate Build Management */}
+            {/* Selected Catalog Item Editor & Separate Build Management */}
             {selectedGame && (
               <div className="space-y-6 lg:col-span-8">
-                {/* 1. Game Metadata & Media Editor */}
+                {/* 1. Storefront Metadata & Media Editor */}
                 <form
                   onSubmit={handleSaveGame}
                   className="space-y-6 rounded-xl border border-zinc-800 bg-[#121216] p-6"
@@ -1525,7 +1681,9 @@ export function AdminDashboardView({
                         Edit {selectedGame.title} — Storefront Metadata
                       </h3>
                       <p className="mt-0.5 text-xs text-zinc-400">
-                        Catalogue descriptions, screenshots, trailer links, and changelog notes.
+                        {editStoreChannel === 'apps' ? 'SAMCORP App Store' : 'SAMCORP Game Store'} ·
+                        Catalogue descriptions, cover art, screenshots, trailer links, and changelog
+                        notes.
                       </p>
                     </div>
                     <button
@@ -1537,7 +1695,7 @@ export function AdminDashboardView({
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                     <div>
                       <label className="mb-1 block text-xs text-zinc-400">Title</label>
                       <input
@@ -1546,6 +1704,43 @@ export function AdminDashboardView({
                         onChange={(e) => setEditTitle(e.target.value)}
                         className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
                       />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-zinc-400">Subtitle</label>
+                      <input
+                        type="text"
+                        value={editSubtitle}
+                        onChange={(e) => setEditSubtitle(e.target.value)}
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                    <div>
+                      <label className="mb-1 block text-xs text-zinc-400">Storefront</label>
+                      <select
+                        value={editStoreChannel}
+                        onChange={(e) => {
+                          const nextStore = e.target.value as StoreChannel;
+                          setEditStoreChannel(nextStore);
+                          if (
+                            nextStore === 'apps' &&
+                            !(APP_CATEGORIES as readonly string[]).includes(editCategory)
+                          ) {
+                            setEditCategory('Productivity');
+                          } else if (
+                            nextStore === 'games' &&
+                            !(GAME_CATEGORIES as readonly string[]).includes(editCategory)
+                          ) {
+                            setEditCategory('Action');
+                          }
+                        }}
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
+                      >
+                        <option value="games">Game Store</option>
+                        <option value="apps">App Store</option>
+                      </select>
                     </div>
                     <div>
                       <label className="mb-1 block text-xs text-zinc-400">Developer</label>
@@ -1560,15 +1755,38 @@ export function AdminDashboardView({
                       <label className="mb-1 block text-xs text-zinc-400">Category</label>
                       <select
                         value={editCategory}
-                        onChange={(e) => setEditCategory(e.target.value as GameCategory)}
+                        onChange={(e) => setEditCategory(e.target.value as CatalogCategory)}
                         className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
                       >
-                        <option value="Racing">Racing</option>
-                        <option value="Action">Action</option>
-                        <option value="Tactical">Tactical</option>
-                        <option value="Simulation">Simulation</option>
+                        <optgroup label="Game Store Categories">
+                          {GAME_CATEGORIES.map((cat) => (
+                            <option key={cat} value={cat}>
+                              {cat}
+                            </option>
+                          ))}
+                        </optgroup>
+                        <optgroup label="App Store Categories">
+                          {APP_CATEGORIES.map((cat) => (
+                            <option key={cat} value={cat}>
+                              {cat}
+                            </option>
+                          ))}
+                        </optgroup>
                       </select>
                     </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs text-zinc-400">
+                      Cover Image URL (leave blank for SAMCORP SVG art)
+                    </label>
+                    <input
+                      type="text"
+                      value={editCoverImage}
+                      onChange={(e) => setEditCoverImage(e.target.value)}
+                      placeholder="https://... or /assets/..."
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
+                    />
                   </div>
 
                   <div>
@@ -1605,7 +1823,7 @@ export function AdminDashboardView({
                     </div>
                     <div>
                       <label className="mb-1 block text-xs text-zinc-400">
-                        Trailer / Gameplay Video URL (https://...)
+                        Trailer / Preview Video URL (https://...)
                       </label>
                       <input
                         type="url"

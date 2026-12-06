@@ -9,6 +9,7 @@ import type {
   OrderRecord,
   PaymentCapabilitiesResponse,
   PaymentChannel,
+  StoreChannel,
   SupportTicket,
   WishlistItem,
 } from '../types';
@@ -461,6 +462,7 @@ export const api = {
   createGame: (
     adminToken: string,
     payload: {
+      storeChannel?: StoreChannel;
       title: string;
       subtitle: string;
       developer: string;

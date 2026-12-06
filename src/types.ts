@@ -1,4 +1,15 @@
+export type StoreChannel = 'games' | 'apps';
+
 export type GameCategory = 'Racing' | 'Action' | 'Tactical' | 'Simulation';
+
+export type AppCategory =
+  | 'Productivity'
+  | 'Utilities'
+  | 'Developer Tools'
+  | 'Media & Audio'
+  | 'System Security';
+
+export type CatalogCategory = GameCategory | AppCategory;
 
 export type EditionKey =
   | 'windows-lite'
@@ -40,11 +51,12 @@ export interface GameUpdateNote {
 export interface GameProduct {
   id: string;
   slug: string;
+  storeChannel?: StoreChannel;
   title: string;
   subtitle: string;
   developer: string;
   publisher: string;
-  category: GameCategory;
+  category: CatalogCategory;
   releaseDate: string;
   featured: boolean;
   isLatest: boolean;

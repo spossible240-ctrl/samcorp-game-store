@@ -10,7 +10,7 @@ import type {
   SupportTicket,
   WishlistItem,
 } from '../src/types.ts';
-import { SEED_ANNOUNCEMENTS, SEED_GAMES } from './seedData.ts';
+import { SEED_ANNOUNCEMENTS, SEED_APPS, SEED_GAMES } from './seedData.ts';
 
 export interface StoredUser extends CustomerUser {
   passwordHash: string;
@@ -31,6 +31,7 @@ export interface StoreDatabase {
   downloads: DownloadLog[];
   supportTickets: SupportTicket[];
   adminCredential: AdminCredentialState | null;
+  appsSeeded?: boolean;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -48,7 +49,7 @@ function ensureDirectories() {
 
 function createInitialState(): StoreDatabase {
   return {
-    games: structuredClone(SEED_GAMES),
+    games: structuredClone([...SEED_GAMES, ...SEED_APPS]),
     announcements: structuredClone(SEED_ANNOUNCEMENTS),
     users: [],
     orders: [],
@@ -57,6 +58,7 @@ function createInitialState(): StoreDatabase {
     downloads: [],
     supportTickets: [],
     adminCredential: null,
+    appsSeeded: true,
   };
 }
 
@@ -79,8 +81,9 @@ export function readDb(): StoreDatabase {
       Array.isArray(parsed.games) && parsed.games.length > 0
         ? parsed.games
         : structuredClone(SEED_GAMES);
-    const normalizedGames = rawGames.map((g) => ({
+    const normalizedGames: GameProduct[] = rawGames.map((g) => ({
       ...g,
+      storeChannel: g.storeChannel === 'apps' ? 'apps' : 'games',
       editions: g.editions.map((ed) => ({
         ...ed,
         releaseDate: ed.releaseDate ?? (ed.availability === 'coming-soon' ? 'TBA' : g.releaseDate),
@@ -90,6 +93,17 @@ export function readDb(): StoreDatabase {
         r2ObjectKey: ed.r2ObjectKey ?? null,
       })),
     }));
+
+    let migratedApps = false;
+    if (!parsed.appsSeeded && !normalizedGames.some((g) => g.storeChannel === 'apps')) {
+      const existingIds = new Set(normalizedGames.map((g) => g.id));
+      for (const appSlot of SEED_APPS) {
+        if (!existingIds.has(appSlot.id)) {
+          normalizedGames.push(structuredClone(appSlot));
+        }
+      }
+      migratedApps = true;
+    }
 
     cachedDb = {
       games: normalizedGames,
@@ -101,7 +115,11 @@ export function readDb(): StoreDatabase {
       downloads: Array.isArray(parsed.downloads) ? parsed.downloads : [],
       supportTickets: Array.isArray(parsed.supportTickets) ? parsed.supportTickets : [],
       adminCredential: parsed.adminCredential ?? null,
+      appsSeeded: parsed.appsSeeded ?? true,
     };
+    if (migratedApps) {
+      writeDb(cachedDb);
+    }
     return cachedDb;
   } catch {
     const initial = createInitialState();

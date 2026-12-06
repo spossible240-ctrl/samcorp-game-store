@@ -73,7 +73,7 @@ export function ProductDetailView({
         </button>
 
         <div className="text-xs text-zinc-500">
-          <span>SAMCORP Storefront</span>
+          <span>{game.storeChannel === 'apps' ? 'SAMCORP App Store' : 'SAMCORP Game Store'}</span>
           <span className="mx-1.5" aria-hidden="true">/</span>
           <span>{game.category}</span>
           <span className="mx-1.5" aria-hidden="true">/</span>

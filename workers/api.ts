@@ -9,7 +9,7 @@
  * - Graceful read-only demonstration catalog fallback if D1 is not yet bound
  */
 
-import { SEED_ANNOUNCEMENTS, SEED_GAMES } from '../server/seedData.ts';
+import { SEED_ANNOUNCEMENTS, SEED_APPS, SEED_GAMES } from '../server/seedData.ts';
 import {
   convertKshToUsdString,
   createPayPalOrder,
@@ -25,10 +25,10 @@ import {
 import type {
   AdminCustomerSummary,
   Announcement,
+  CatalogCategory,
   DownloadLog,
   EditionAvailability,
   EditionKey,
-  GameCategory,
   GameEdition,
   GameProduct,
   LibraryItem,
@@ -36,6 +36,7 @@ import type {
   OrderStatus,
   PaymentChannel,
   PaymentProcessor,
+  StoreChannel,
   SupportTicket,
   WishlistItem,
 } from '../src/types.ts';
@@ -384,6 +385,16 @@ function isSafeMediaUrl(value: string): boolean {
   }
 }
 
+const GAME_CATEGORIES = ['Racing', 'Action', 'Tactical', 'Simulation'] as const;
+const APP_CATEGORIES = [
+  'Productivity',
+  'Utilities',
+  'Developer Tools',
+  'Media & Audio',
+  'System Security',
+] as const;
+const ALL_CATALOG_CATEGORIES = [...GAME_CATEGORIES, ...APP_CATEGORIES] as const;
+
 function sanitizeGameForPublic(game: GameProduct): GameProduct {
   return {
     ...game,
@@ -463,6 +474,7 @@ const D1_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS games (
     id TEXT PRIMARY KEY,
     slug TEXT NOT NULL UNIQUE,
+    store_channel TEXT NOT NULL DEFAULT 'games',
     title TEXT NOT NULL,
     subtitle TEXT NOT NULL,
     developer TEXT NOT NULL,
@@ -585,18 +597,24 @@ const D1_SCHEMA_STATEMENTS = [
     password_hash TEXT NOT NULL,
     claimed_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS store_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
 ];
 
 async function upsertGameInD1(db: D1DatabaseBinding, game: GameProduct): Promise<void> {
+  const storeChannel: StoreChannel = game.storeChannel === 'apps' ? 'apps' : 'games';
   await db
     .prepare(
       `INSERT INTO games (
-        id, slug, title, subtitle, developer, publisher, category, release_date,
+        id, slug, store_channel, title, subtitle, developer, publisher, category, release_date,
         featured, is_latest, is_demo_data, short_description, full_description,
         cover_image, hero_image, screenshots_json, video_url, features_json,
         system_requirements_json, update_history_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
+        store_channel = excluded.store_channel,
         title = excluded.title,
         subtitle = excluded.subtitle,
         developer = excluded.developer,
@@ -617,6 +635,7 @@ async function upsertGameInD1(db: D1DatabaseBinding, game: GameProduct): Promise
     .bind(
       game.id,
       game.slug,
+      storeChannel,
       game.title,
       game.subtitle,
       game.developer,
@@ -759,11 +778,22 @@ async function migrateOrdersTableIfNeeded(db: D1DatabaseBinding): Promise<void> 
   await db.prepare('ALTER TABLE orders_v2 RENAME TO orders').run();
 }
 
+async function ensureGamesStoreChannelColumn(db: D1DatabaseBinding): Promise<void> {
+  const { results } = await db.prepare('PRAGMA table_info(games)').all<{ name: string }>();
+  const hasColumn = results.some((col) => col.name === 'store_channel');
+  if (!hasColumn) {
+    await db
+      .prepare("ALTER TABLE games ADD COLUMN store_channel TEXT NOT NULL DEFAULT 'games'")
+      .run();
+  }
+}
+
 async function ensureD1Ready(db: D1DatabaseBinding): Promise<void> {
   if (d1Bootstrapped) return;
   for (const stmt of D1_SCHEMA_STATEMENTS) {
     await db.prepare(stmt).run();
   }
+  await ensureGamesStoreChannelColumn(db);
   await migrateOrdersTableIfNeeded(db);
   await db
     .prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_processor_order_id ON orders(processor_order_id)')
@@ -779,6 +809,22 @@ async function ensureD1Ready(db: D1DatabaseBinding): Promise<void> {
     for (const game of SEED_GAMES) {
       await upsertGameInD1(db, game);
     }
+  }
+  const appsMeta = await db
+    .prepare("SELECT value FROM store_meta WHERE key = 'apps_seeded_v1'")
+    .first<{ value: string }>();
+  if (!appsMeta) {
+    const existingAppCount = await db
+      .prepare("SELECT COUNT(*) AS cnt FROM games WHERE store_channel = 'apps'")
+      .first<{ cnt: number }>();
+    if (!existingAppCount || Number(existingAppCount.cnt) === 0) {
+      for (const appSlot of SEED_APPS) {
+        await upsertGameInD1(db, appSlot);
+      }
+    }
+    await db
+      .prepare("INSERT OR REPLACE INTO store_meta (key, value) VALUES ('apps_seeded_v1', '1')")
+      .run();
   }
   const annCountRow = await db.prepare('SELECT COUNT(*) AS cnt FROM announcements').first<{ cnt: number }>();
   if (!annCountRow || Number(annCountRow.cnt) === 0) {
@@ -797,6 +843,7 @@ async function ensureD1Ready(db: D1DatabaseBinding): Promise<void> {
 interface GameRow {
   id: string;
   slug: string;
+  store_channel?: string;
   title: string;
   subtitle: string;
   developer: string;
@@ -880,11 +927,12 @@ function mapGameRow(row: GameRow, editions: GameEdition[]): GameProduct {
   return {
     id: row.id,
     slug: row.slug,
+    storeChannel: row.store_channel === 'apps' ? 'apps' : 'games',
     title: row.title,
     subtitle: row.subtitle,
     developer: row.developer,
     publisher: row.publisher,
-    category: row.category as GameCategory,
+    category: row.category as CatalogCategory,
     releaseDate: row.release_date,
     featured: Boolean(row.featured),
     isLatest: Boolean(row.is_latest),
@@ -1388,7 +1436,9 @@ export default {
       // 2. Public Catalog
       if (pathname === '/api/catalog' && method === 'GET') {
         if (!env.DB) {
-          return Response.json({ games: SEED_GAMES.map(sanitizeGameForPublic) });
+          return Response.json({
+            games: [...SEED_GAMES, ...SEED_APPS].map(sanitizeGameForPublic),
+          });
         }
         const games = await loadGamesFromD1(env.DB);
         return Response.json({ games: games.map(sanitizeGameForPublic) });
@@ -2683,7 +2733,7 @@ export default {
 
         const game = env.DB
           ? await loadSingleGameFromD1(env.DB, gameId)
-          : SEED_GAMES.find((g) => g.id === gameId) || null;
+          : [...SEED_GAMES, ...SEED_APPS].find((g) => g.id === gameId) || null;
         const edition = game?.editions.find((e) => e.id === editionId);
         if (!game || !edition) return jsonError('Game edition not found.', 404);
 
@@ -2774,7 +2824,7 @@ export default {
 
         const game = env.DB
           ? await loadSingleGameFromD1(env.DB, claims.gameId)
-          : SEED_GAMES.find((g) => g.id === claims.gameId) || null;
+          : [...SEED_GAMES, ...SEED_APPS].find((g) => g.id === claims.gameId) || null;
         const edition = game?.editions.find((e) => e.id === claims.editionId);
         if (!game || !edition || edition.availability !== 'available') {
           return jsonError('Requested build is no longer available.', 404);
@@ -3339,14 +3389,18 @@ export default {
         await ensureD1Ready(env.DB);
 
         const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const storeChannel: StoreChannel = body.storeChannel === 'apps' ? 'apps' : 'games';
         const title = String(body.title || '').trim();
-        const subtitle = String(body.subtitle || '').trim() || 'Digital PC & Mobile Edition';
+        const subtitle =
+          String(body.subtitle || '').trim() ||
+          (storeChannel === 'apps' ? 'Android & Windows Application' : 'Digital PC & Mobile Edition');
         const developer = String(body.developer || 'SAMCORP Interactive').trim();
-        const category = (['Racing', 'Action', 'Tactical', 'Simulation'].includes(
-          String(body.category || '')
-        )
-          ? String(body.category)
-          : 'Action') as GameCategory;
+        const rawCategory = String(body.category || '');
+        const category = ((ALL_CATALOG_CATEGORIES as readonly string[]).includes(rawCategory)
+          ? rawCategory
+          : storeChannel === 'apps'
+            ? 'Productivity'
+            : 'Action') as CatalogCategory;
         const shortDescription = String(body.shortDescription || '').trim();
         const fullDescription = String(body.fullDescription || shortDescription).trim();
         const windowsFullPrice = Math.max(0, Math.round(Number(body.windowsFullPrice ?? 200)));
@@ -3356,7 +3410,7 @@ export default {
         const videoUrl = rawVideo && isSafeMediaUrl(rawVideo) ? rawVideo : null;
 
         if (title.length < 2 || shortDescription.length < 10) {
-          return jsonError('Game title and description are required.', 400);
+          return jsonError('Title and description are required.', 400);
         }
 
         const rand = new Uint8Array(2);
@@ -3371,18 +3425,20 @@ export default {
         const now = new Date().toISOString();
         const updRand = new Uint8Array(3);
         crypto.getRandomValues(updRand);
+        const isApp = storeChannel === 'apps';
 
         const newGame: GameProduct = {
           id: slug,
           slug,
+          storeChannel,
           title,
           subtitle,
           developer,
           publisher: 'SAMCORP Publishing',
           category,
-          releaseDate: now.slice(0, 10),
+          releaseDate: isApp ? 'TBA' : now.slice(0, 10),
           featured: false,
-          isLatest: true,
+          isLatest: !isApp,
           isDemoData: false,
           shortDescription,
           fullDescription,
@@ -3392,20 +3448,25 @@ export default {
           videoUrl,
           features: Array.isArray(body.features)
             ? body.features.map((f) => String(f).trim()).filter(Boolean)
-            : ['Windows Lite Free Demo support', 'Windows Full Edition verified licensing'],
+            : isApp
+              ? [
+                  'Target formats: Windows .zip archive & Android .apk package',
+                  'Server-verified checkout and private signed build delivery',
+                ]
+              : ['Windows Lite Free Demo support', 'Windows Full Edition verified licensing'],
           systemRequirements: {
             windows: {
               os: 'Windows 10 / 11 (64-bit)',
-              processor: 'Intel Core i5 / AMD Ryzen 5',
-              memory: '16 GB RAM',
-              graphics: 'NVIDIA RTX 2060 / AMD RX 6600',
-              storage: '12 GB SSD',
+              processor: isApp ? '64-bit x86_64 CPU' : 'Intel Core i5 / AMD Ryzen 5',
+              memory: isApp ? '8 GB RAM' : '16 GB RAM',
+              graphics: isApp ? 'Integrated or Dedicated GPU' : 'NVIDIA RTX 2060 / AMD RX 6600',
+              storage: isApp ? '500 MB available space' : '12 GB SSD',
             },
             android: {
-              os: 'Android 13 or later',
-              processor: 'Snapdragon 8 Gen 2',
-              memory: '8 GB RAM',
-              storage: '4 GB',
+              os: isApp ? 'Android 12 or later' : 'Android 13 or later',
+              processor: isApp ? '64-bit ARMv8 processor' : 'Snapdragon 8 Gen 2',
+              memory: isApp ? '4 GB RAM' : '8 GB RAM',
+              storage: isApp ? '250 MB available space' : '4 GB',
             },
           },
           editions: [
@@ -3415,10 +3476,12 @@ export default {
               platform: 'Windows',
               tier: 'Lite',
               priceKsh: 0,
-              version: '1.0.0-demo',
-              releaseDate: now.slice(0, 10),
-              releaseNotes: 'Free Windows Lite demo edition.',
-              availability: 'available',
+              version: isApp ? 'Coming Soon' : '1.0.0-demo',
+              releaseDate: isApp ? 'TBA' : now.slice(0, 10),
+              releaseNotes: isApp
+                ? 'No published Windows Lite build yet.'
+                : 'Free Windows Lite demo edition.',
+              availability: isApp ? 'coming-soon' : 'available',
               fileSizeLabel: 'TBA',
               fileSizeBytes: null,
               fileName: null,
@@ -3435,10 +3498,12 @@ export default {
               platform: 'Windows',
               tier: 'Full',
               priceKsh: windowsFullPrice,
-              version: '1.0.0',
-              releaseDate: now.slice(0, 10),
-              releaseNotes: 'Full Windows release edition.',
-              availability: 'available',
+              version: isApp ? 'Coming Soon' : '1.0.0',
+              releaseDate: isApp ? 'TBA' : now.slice(0, 10),
+              releaseNotes: isApp
+                ? 'No published Windows Full build yet.'
+                : 'Full Windows release edition.',
+              availability: isApp ? 'coming-soon' : 'available',
               fileSizeLabel: 'TBA',
               fileSizeBytes: null,
               fileName: null,
@@ -3457,7 +3522,9 @@ export default {
               priceKsh: 0,
               version: 'Coming Soon',
               releaseDate: 'TBA',
-              releaseNotes: 'Android Lite demo coming soon.',
+              releaseNotes: isApp
+                ? 'No published Android Lite build yet.'
+                : 'Android Lite demo coming soon.',
               availability: 'coming-soon',
               fileSizeLabel: 'TBA',
               fileSizeBytes: null,
@@ -3477,7 +3544,9 @@ export default {
               priceKsh: Math.max(0, Math.round(windowsFullPrice * 0.75)),
               version: 'Coming Soon',
               releaseDate: 'TBA',
-              releaseNotes: 'Android Full release coming soon.',
+              releaseNotes: isApp
+                ? 'No published Android Full build yet.'
+                : 'Android Full release coming soon.',
               availability: 'coming-soon',
               fileSizeLabel: 'TBA',
               fileSizeBytes: null,
@@ -3493,10 +3562,14 @@ export default {
           updateHistory: [
             {
               id: `upd-${bytesToHex(updRand)}`,
-              version: '1.0.0',
+              version: isApp ? '0.1.0' : '1.0.0',
               date: now.slice(0, 10),
               summary: 'Initial SAMCORP Store listing',
-              changes: ['Added to SAMCORP GAME STORE catalog.'],
+              changes: [
+                isApp
+                  ? 'Added to SAMCORP APP STORE catalog.'
+                  : 'Added to SAMCORP GAME STORE catalog.',
+              ],
             },
           ],
         };
@@ -3505,7 +3578,7 @@ export default {
         return Response.json({ game: newGame }, { status: 201 });
       }
 
-      // 19. Admin: Edit / Delete Game
+      // 19. Admin: Edit / Delete Game or App
       const adminGameMatch = pathname.match(/^\/api\/admin\/games\/([^/]+)$/);
       if (adminGameMatch && (method === 'PATCH' || method === 'DELETE')) {
         const admin = await authenticateAdmin(request, env);
@@ -3518,16 +3591,19 @@ export default {
           const existing = await env.DB.prepare('SELECT id FROM games WHERE id = ?')
             .bind(gameId)
             .first<{ id: string }>();
-          if (!existing) return jsonError('Game not found.', 404);
+          if (!existing) return jsonError('Catalog item not found.', 404);
           await env.DB.prepare('DELETE FROM game_editions WHERE game_id = ?').bind(gameId).run();
           await env.DB.prepare('DELETE FROM games WHERE id = ?').bind(gameId).run();
           return Response.json({ deletedId: gameId });
         }
 
         const game = await loadSingleGameFromD1(env.DB, gameId);
-        if (!game) return jsonError('Game not found.', 404);
+        if (!game) return jsonError('Catalog item not found.', 404);
 
         const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        if (body.storeChannel === 'games' || body.storeChannel === 'apps') {
+          game.storeChannel = body.storeChannel;
+        }
         if (typeof body.title === 'string' && body.title.trim()) game.title = body.title.trim();
         if (typeof body.subtitle === 'string' && body.subtitle.trim()) {
           game.subtitle = body.subtitle.trim();
@@ -3543,9 +3619,19 @@ export default {
         }
         if (
           typeof body.category === 'string' &&
-          ['Racing', 'Action', 'Tactical', 'Simulation'].includes(body.category)
+          (ALL_CATALOG_CATEGORIES as readonly string[]).includes(body.category)
         ) {
-          game.category = body.category as GameCategory;
+          game.category = body.category as CatalogCategory;
+        }
+        if (typeof body.coverImage === 'string') {
+          const trimmedCover = body.coverImage.trim();
+          if (!trimmedCover) {
+            game.coverImage = `svg:${game.title}`;
+            game.heroImage = game.coverImage;
+          } else if (isSafeMediaUrl(trimmedCover)) {
+            game.coverImage = trimmedCover;
+            game.heroImage = trimmedCover;
+          }
         }
         if (typeof body.videoUrl === 'string') {
           const trimmed = body.videoUrl.trim();

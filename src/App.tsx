@@ -328,7 +328,7 @@ export default function App() {
   function navigateTo(next: ActiveRoute, game?: GameProduct) {
     if (game) {
       setSelectedGameId(game.id);
-      setActiveStore('games');
+      setActiveStore(game.storeChannel === 'apps' ? 'apps' : 'games');
     } else if (next === 'apps') {
       setActiveStore('apps');
     } else if (next === 'store') {
@@ -361,6 +361,8 @@ export default function App() {
   }
 
   const activeStoreRoute: ActiveRoute = activeStore === 'apps' ? 'apps' : 'store';
+  const gameStoreItems = games.filter((g) => (g.storeChannel || 'games') === 'games');
+  const appStoreItems = games.filter((g) => g.storeChannel === 'apps');
 
   return (
     <div className="flex min-h-screen flex-col bg-[#09090b] text-zinc-100">
@@ -501,7 +503,7 @@ export default function App() {
           >
             {route === 'store' && (
               <StorefrontView
-                games={games}
+                games={gameStoreItems}
                 announcements={announcements}
                 loading={catalogLoading}
                 error={catalogError}
@@ -519,7 +521,12 @@ export default function App() {
 
             {route === 'apps' && (
               <AppStoreView
+                apps={appStoreItems}
+                loading={catalogLoading}
+                error={catalogError}
                 paymentCapabilities={paymentCapabilities}
+                onRetryLoad={loadPublicData}
+                onSelectApp={(app) => navigateTo('product', app)}
                 onSwitchToGameStore={() => handleSelectStore('games')}
                 onOpenLibrary={() => navigateTo('library')}
                 onOpenSupport={() => navigateTo('support')}
@@ -534,7 +541,9 @@ export default function App() {
                 paymentCapabilities={paymentCapabilities}
                 isWishlisted={portal.wishlist.some((w) => w.gameId === selectedGame.id)}
                 downloadingKey={downloadingKey}
-                onBack={() => navigateTo('store')}
+                onBack={() =>
+                  navigateTo(selectedGame.storeChannel === 'apps' ? 'apps' : 'store')
+                }
                 onDownloadEdition={handleDownloadEdition}
                 onBuyEdition={(game, edition) => setCheckoutTarget({ game, edition })}
                 onToggleWishlist={handleToggleWishlist}
@@ -591,6 +600,7 @@ export default function App() {
             {route === 'admin' && (
               <AdminDashboardView
                 adminToken={adminToken}
+                activeStore={activeStore}
                 onAdminAuthenticated={(token) => setAdminToken(token)}
                 onAdminLogout={() => setAdminToken(null)}
                 onCatalogMutated={loadPublicData}

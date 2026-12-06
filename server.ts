@@ -51,10 +51,11 @@ import {
 import type {
   AdminCustomerSummary,
   Announcement,
+  CatalogCategory,
   EditionKey,
-  GameCategory,
   GameProduct,
   PaymentChannel,
+  StoreChannel,
 } from './src/types.ts';
 
 interface AuthenticatedRequest extends Request {
@@ -78,6 +79,16 @@ function isSafeMediaUrl(value: string): boolean {
     return false;
   }
 }
+
+const GAME_CATEGORIES = ['Racing', 'Action', 'Tactical', 'Simulation'] as const;
+const APP_CATEGORIES = [
+  'Productivity',
+  'Utilities',
+  'Developer Tools',
+  'Media & Audio',
+  'System Security',
+] as const;
+const ALL_CATALOG_CATEGORIES = [...GAME_CATEGORIES, ...APP_CATEGORIES] as const;
 
 function sanitizeGameForPublic(game: GameProduct): GameProduct {
   return {
@@ -1681,14 +1692,20 @@ async function startServer() {
     });
   });
 
-  // Admin: Add Game
+  // Admin: Add Game or App
   app.post('/api/admin/games', requireAdmin, (req, res) => {
+    const storeChannel: StoreChannel = req.body?.storeChannel === 'apps' ? 'apps' : 'games';
     const title = String(req.body?.title || '').trim();
-    const subtitle = String(req.body?.subtitle || '').trim() || 'Digital PC & Mobile Edition';
+    const subtitle =
+      String(req.body?.subtitle || '').trim() ||
+      (storeChannel === 'apps' ? 'Android & Windows Application' : 'Digital PC & Mobile Edition');
     const developer = String(req.body?.developer || 'SAMCORP Interactive').trim();
-    const category = (['Racing', 'Action', 'Tactical', 'Simulation'].includes(req.body?.category)
-      ? req.body.category
-      : 'Action') as GameCategory;
+    const rawCategory = String(req.body?.category || '');
+    const category = ((ALL_CATALOG_CATEGORIES as readonly string[]).includes(rawCategory)
+      ? rawCategory
+      : storeChannel === 'apps'
+        ? 'Productivity'
+        : 'Action') as CatalogCategory;
     const shortDescription = String(req.body?.shortDescription || '').trim();
     const fullDescription = String(req.body?.fullDescription || shortDescription).trim();
     const windowsFullPrice = Math.max(0, Math.round(Number(req.body?.windowsFullPrice ?? 200)));
@@ -1698,7 +1715,7 @@ async function startServer() {
     const videoUrl = rawVideo && isSafeMediaUrl(rawVideo) ? rawVideo : null;
 
     if (title.length < 2 || shortDescription.length < 10) {
-      res.status(400).json({ error: 'Game title and description are required.' });
+      res.status(400).json({ error: 'Title and description are required.' });
       return;
     }
 
@@ -1711,17 +1728,19 @@ async function startServer() {
       crypto.randomBytes(2).toString('hex');
 
     const now = new Date().toISOString();
+    const isApp = storeChannel === 'apps';
     const newGame: GameProduct = {
       id: slug,
       slug,
+      storeChannel,
       title,
       subtitle,
       developer,
       publisher: 'SAMCORP Publishing',
       category,
-      releaseDate: now.slice(0, 10),
+      releaseDate: isApp ? 'TBA' : now.slice(0, 10),
       featured: false,
-      isLatest: true,
+      isLatest: !isApp,
       isDemoData: false,
       shortDescription,
       fullDescription,
@@ -1731,20 +1750,25 @@ async function startServer() {
       videoUrl,
       features: Array.isArray(req.body?.features)
         ? req.body.features.map((f: unknown) => String(f).trim()).filter(Boolean)
-        : ['Windows Lite Free Demo support', 'Windows Full Edition verified licensing'],
+        : isApp
+          ? [
+              'Target formats: Windows .zip archive & Android .apk package',
+              'Server-verified checkout and private signed build delivery',
+            ]
+          : ['Windows Lite Free Demo support', 'Windows Full Edition verified licensing'],
       systemRequirements: {
         windows: {
           os: 'Windows 10 / 11 (64-bit)',
-          processor: 'Intel Core i5 / AMD Ryzen 5',
-          memory: '16 GB RAM',
-          graphics: 'NVIDIA RTX 2060 / AMD RX 6600',
-          storage: '12 GB SSD',
+          processor: isApp ? '64-bit x86_64 CPU' : 'Intel Core i5 / AMD Ryzen 5',
+          memory: isApp ? '8 GB RAM' : '16 GB RAM',
+          graphics: isApp ? 'Integrated or Dedicated GPU' : 'NVIDIA RTX 2060 / AMD RX 6600',
+          storage: isApp ? '500 MB available space' : '12 GB SSD',
         },
         android: {
-          os: 'Android 13 or later',
-          processor: 'Snapdragon 8 Gen 2',
-          memory: '8 GB RAM',
-          storage: '4 GB',
+          os: isApp ? 'Android 12 or later' : 'Android 13 or later',
+          processor: isApp ? '64-bit ARMv8 processor' : 'Snapdragon 8 Gen 2',
+          memory: isApp ? '4 GB RAM' : '8 GB RAM',
+          storage: isApp ? '250 MB available space' : '4 GB',
         },
       },
       editions: [
@@ -1754,10 +1778,12 @@ async function startServer() {
           platform: 'Windows',
           tier: 'Lite',
           priceKsh: 0,
-          version: '1.0.0-demo',
-          releaseDate: now.slice(0, 10),
-          releaseNotes: 'Free Windows Lite demo edition.',
-          availability: 'available',
+          version: isApp ? 'Coming Soon' : '1.0.0-demo',
+          releaseDate: isApp ? 'TBA' : now.slice(0, 10),
+          releaseNotes: isApp
+            ? 'No published Windows Lite build yet.'
+            : 'Free Windows Lite demo edition.',
+          availability: isApp ? 'coming-soon' : 'available',
           fileSizeLabel: 'TBA',
           fileSizeBytes: null,
           fileName: null,
@@ -1774,10 +1800,12 @@ async function startServer() {
           platform: 'Windows',
           tier: 'Full',
           priceKsh: windowsFullPrice,
-          version: '1.0.0',
-          releaseDate: now.slice(0, 10),
-          releaseNotes: 'Full Windows release edition.',
-          availability: 'available',
+          version: isApp ? 'Coming Soon' : '1.0.0',
+          releaseDate: isApp ? 'TBA' : now.slice(0, 10),
+          releaseNotes: isApp
+            ? 'No published Windows Full build yet.'
+            : 'Full Windows release edition.',
+          availability: isApp ? 'coming-soon' : 'available',
           fileSizeLabel: 'TBA',
           fileSizeBytes: null,
           fileName: null,
@@ -1796,7 +1824,7 @@ async function startServer() {
           priceKsh: 0,
           version: 'Coming Soon',
           releaseDate: 'TBA',
-          releaseNotes: 'Android Lite demo coming soon.',
+          releaseNotes: isApp ? 'No published Android Lite build yet.' : 'Android Lite demo coming soon.',
           availability: 'coming-soon',
           fileSizeLabel: 'TBA',
           fileSizeBytes: null,
@@ -1816,7 +1844,7 @@ async function startServer() {
           priceKsh: Math.max(0, Math.round(windowsFullPrice * 0.75)),
           version: 'Coming Soon',
           releaseDate: 'TBA',
-          releaseNotes: 'Android Full release coming soon.',
+          releaseNotes: isApp ? 'No published Android Full build yet.' : 'Android Full release coming soon.',
           availability: 'coming-soon',
           fileSizeLabel: 'TBA',
           fileSizeBytes: null,
@@ -1832,10 +1860,14 @@ async function startServer() {
       updateHistory: [
         {
           id: `upd-${crypto.randomBytes(3).toString('hex')}`,
-          version: '1.0.0',
+          version: isApp ? '0.1.0' : '1.0.0',
           date: now.slice(0, 10),
           summary: 'Initial SAMCORP Store listing',
-          changes: ['Added to SAMCORP GAME STORE catalog.'],
+          changes: [
+            isApp
+              ? 'Added to SAMCORP APP STORE catalog.'
+              : 'Added to SAMCORP GAME STORE catalog.',
+          ],
         },
       ],
     };
@@ -1846,15 +1878,18 @@ async function startServer() {
     res.status(201).json({ game: newGame });
   });
 
-  // Admin: Edit Game Details, Prices, Screenshots, Video, Version Updates
+  // Admin: Edit Game/App Details, Store Channel, Prices, Screenshots, Video, Version Updates
   app.patch('/api/admin/games/:id', requireAdmin, (req, res) => {
     const db = readDb();
     const game = db.games.find((g) => g.id === req.params.id);
     if (!game) {
-      res.status(404).json({ error: 'Game not found.' });
+      res.status(404).json({ error: 'Catalog item not found.' });
       return;
     }
 
+    if (req.body?.storeChannel === 'games' || req.body?.storeChannel === 'apps') {
+      game.storeChannel = req.body.storeChannel;
+    }
     if (typeof req.body?.title === 'string' && req.body.title.trim()) {
       game.title = req.body.title.trim();
     }
@@ -1870,8 +1905,21 @@ async function startServer() {
     if (typeof req.body?.fullDescription === 'string' && req.body.fullDescription.trim()) {
       game.fullDescription = req.body.fullDescription.trim();
     }
-    if (typeof req.body?.category === 'string' && ['Racing', 'Action', 'Tactical', 'Simulation'].includes(req.body.category)) {
-      game.category = req.body.category as GameCategory;
+    if (
+      typeof req.body?.category === 'string' &&
+      (ALL_CATALOG_CATEGORIES as readonly string[]).includes(req.body.category)
+    ) {
+      game.category = req.body.category as CatalogCategory;
+    }
+    if (typeof req.body?.coverImage === 'string') {
+      const trimmedCover = req.body.coverImage.trim();
+      if (!trimmedCover) {
+        game.coverImage = `svg:${game.title}`;
+        game.heroImage = game.coverImage;
+      } else if (isSafeMediaUrl(trimmedCover)) {
+        game.coverImage = trimmedCover;
+        game.heroImage = trimmedCover;
+      }
     }
     if (typeof req.body?.videoUrl === 'string') {
       const trimmed = req.body.videoUrl.trim();

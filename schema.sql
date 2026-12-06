@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS games (
   id TEXT PRIMARY KEY,
   slug TEXT NOT NULL UNIQUE,
+  store_channel TEXT NOT NULL DEFAULT 'games',
   title TEXT NOT NULL,
   subtitle TEXT NOT NULL,
   developer TEXT NOT NULL,
@@ -148,4 +149,9 @@ CREATE TABLE IF NOT EXISTS admin_config (
   id TEXT PRIMARY KEY,
   password_hash TEXT NOT NULL,
   claimed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS store_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );
