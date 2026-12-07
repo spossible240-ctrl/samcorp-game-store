@@ -22,6 +22,13 @@ import {
   AlertTriangle,
   X,
   KeyRound,
+  ImagePlus,
+  Star,
+  Link2,
+  Pencil,
+  ChevronLeft,
+  ChevronRight,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   api,
@@ -32,6 +39,8 @@ import {
   type R2RoundTripReport,
 } from '../lib/api';
 import { formatUsdPrice } from '../lib/currency';
+import { GameCover } from './GameCover';
+import { ItemImageCreativeModal } from './ItemImageCreativeModal';
 import type {
   Announcement,
   AppCategory,
@@ -43,6 +52,33 @@ import type {
   StoreChannel,
 } from '../types';
 import type { StoreMode } from './StoreSwitcher';
+
+const MAX_ITEM_IMAGE_BYTES = 10 * 1024 * 1024;
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/avif',
+]);
+const ALLOWED_IMAGE_EXTENSIONS = /\.(png|jpe?g|webp|avif)$/i;
+
+function isValidMediaImageUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('..')) return false;
+  if (
+    trimmed.startsWith('/assets/') ||
+    trimmed.startsWith('/src/assets/') ||
+    trimmed.startsWith('/api/media/')
+  ) {
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
 
 const GAME_CATEGORIES: GameCategory[] = ['Racing', 'Action', 'Tactical', 'Simulation'];
 const APP_CATEGORIES: AppCategory[] = [
@@ -204,7 +240,17 @@ export function AdminDashboardView({
   const [editFullDesc, setEditFullDesc] = useState('');
   const [editCoverImage, setEditCoverImage] = useState('');
   const [editVideoUrl, setEditVideoUrl] = useState('');
-  const [editScreenshotsText, setEditScreenshotsText] = useState('');
+  const [editScreenshots, setEditScreenshots] = useState<string[]>([]);
+  const [newGalleryImageUrl, setNewGalleryImageUrl] = useState('');
+  const [imageUploadBusy, setImageUploadBusy] = useState(false);
+  const [removingImageKey, setRemovingImageKey] = useState<string | null>(null);
+  const [imageManagerError, setImageManagerError] = useState<string | null>(null);
+  const [creativeEditorState, setCreativeEditorState] = useState<{
+    open: boolean;
+    initialImageSrc: string | null;
+    initialRole: 'cover' | 'screenshot';
+    sourceGalleryUrl: string | null;
+  } | null>(null);
   const [editionDrafts, setEditionDrafts] = useState<
     Record<
       string,
@@ -306,7 +352,11 @@ export function AdminDashboardView({
     setEditFullDesc(game.fullDescription);
     setEditCoverImage(game.coverImage.startsWith('svg:') ? '' : game.coverImage);
     setEditVideoUrl(game.videoUrl || '');
-    setEditScreenshotsText(game.screenshots.join('\n'));
+    setEditScreenshots(Array.isArray(game.screenshots) ? game.screenshots : []);
+    setNewGalleryImageUrl('');
+    setImageManagerError(null);
+    setRemovingImageKey(null);
+    setCreativeEditorState(null);
     const drafts: Record<
       string,
       {
@@ -468,17 +518,280 @@ export function AdminDashboardView({
     }
   }
 
+  function applyUpdatedGameImages(updatedGame: GameProduct) {
+    setEditCoverImage(updatedGame.coverImage.startsWith('svg:') ? '' : updatedGame.coverImage);
+    setEditScreenshots(Array.isArray(updatedGame.screenshots) ? updatedGame.screenshots : []);
+    setOverview((prev) =>
+      prev
+        ? {
+            ...prev,
+            games: prev.games.map((g) => (g.id === updatedGame.id ? updatedGame : g)),
+          }
+        : prev
+    );
+    onCatalogMutated();
+  }
+
+  function validateSelectedImageFile(file: File): string | null {
+    if (file.size === 0) {
+      return `"${file.name}" is empty.`;
+    }
+    if (file.size > MAX_ITEM_IMAGE_BYTES) {
+      return `"${file.name}" exceeds the 10 MB image upload limit.`;
+    }
+    const typeAllowed = file.type ? ALLOWED_IMAGE_MIME_TYPES.has(file.type.toLowerCase()) : false;
+    const extAllowed = ALLOWED_IMAGE_EXTENSIONS.test(file.name);
+    if (!typeAllowed && !extAllowed) {
+      return `"${file.name}" must be a PNG, JPEG, WebP, or AVIF image.`;
+    }
+    return null;
+  }
+
+  async function handleUploadCoverFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || !adminToken || !selectedGameId) return;
+
+    setImageManagerError(null);
+    setErrorMsg(null);
+    setFeedback(null);
+
+    const validationError = validateSelectedImageFile(file);
+    if (validationError) {
+      setImageManagerError(validationError);
+      return;
+    }
+
+    setImageUploadBusy(true);
+    try {
+      const res = await api.uploadItemImage(adminToken, selectedGameId, file, 'cover');
+      applyUpdatedGameImages(res.game);
+      setFeedback('Updated item cover image.');
+    } catch (err) {
+      setImageManagerError(
+        err instanceof Error ? err.message : 'Failed to upload cover image.'
+      );
+    } finally {
+      setImageUploadBusy(false);
+    }
+  }
+
+  async function handleRemoveCoverImage() {
+    if (!adminToken || !selectedGameId) return;
+    setImageManagerError(null);
+    setErrorMsg(null);
+    setFeedback(null);
+    setRemovingImageKey('cover');
+    try {
+      const res = await api.deleteItemImage(adminToken, selectedGameId, 'cover');
+      applyUpdatedGameImages(res.game);
+      setFeedback('Removed custom cover image and restored default SAMCORP artwork.');
+    } catch (err) {
+      setImageManagerError(
+        err instanceof Error ? err.message : 'Failed to remove cover image.'
+      );
+    } finally {
+      setRemovingImageKey(null);
+    }
+  }
+
+  async function handleUploadGalleryFiles(event: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.target.files || []);
+    event.target.value = '';
+    if (files.length === 0 || !adminToken || !selectedGameId) return;
+
+    setImageManagerError(null);
+    setErrorMsg(null);
+    setFeedback(null);
+
+    for (const file of files) {
+      const validationError = validateSelectedImageFile(file);
+      if (validationError) {
+        setImageManagerError(validationError);
+        return;
+      }
+    }
+
+    setImageUploadBusy(true);
+    let uploadedCount = 0;
+    try {
+      for (const file of files) {
+        const res = await api.uploadItemImage(adminToken, selectedGameId, file, 'screenshot');
+        applyUpdatedGameImages(res.game);
+        uploadedCount += 1;
+      }
+      setFeedback(
+        `Added ${uploadedCount} image${uploadedCount === 1 ? '' : 's'} to the item gallery.`
+      );
+    } catch (err) {
+      setImageManagerError(
+        err instanceof Error ? err.message : 'Failed while uploading gallery images.'
+      );
+    } finally {
+      setImageUploadBusy(false);
+    }
+  }
+
+  async function handleAddGalleryImageUrl() {
+    if (!adminToken || !selectedGameId) return;
+    const trimmed = newGalleryImageUrl.trim();
+    setImageManagerError(null);
+    setErrorMsg(null);
+    setFeedback(null);
+
+    if (!trimmed) {
+      setImageManagerError('Enter an image URL before adding.');
+      return;
+    }
+    if (!isValidMediaImageUrl(trimmed)) {
+      setImageManagerError('Enter a valid https://, http://, /assets/, or /api/media/ image URL.');
+      return;
+    }
+    if (editScreenshots.includes(trimmed)) {
+      setImageManagerError('This image is already in the item gallery.');
+      return;
+    }
+
+    setImageUploadBusy(true);
+    try {
+      const nextScreenshots = [...editScreenshots, trimmed];
+      const res = await api.updateGame(adminToken, selectedGameId, {
+        screenshots: nextScreenshots,
+      });
+      applyUpdatedGameImages(res.game);
+      setNewGalleryImageUrl('');
+      setFeedback('Added gallery image URL.');
+    } catch (err) {
+      setImageManagerError(
+        err instanceof Error ? err.message : 'Failed to add gallery image URL.'
+      );
+    } finally {
+      setImageUploadBusy(false);
+    }
+  }
+
+  async function handleSetGalleryAsCover(imageUrl: string) {
+    if (!adminToken || !selectedGameId) return;
+    setImageManagerError(null);
+    setErrorMsg(null);
+    setFeedback(null);
+    setImageUploadBusy(true);
+    try {
+      const res = await api.updateGame(adminToken, selectedGameId, {
+        coverImage: imageUrl,
+      });
+      applyUpdatedGameImages(res.game);
+      setFeedback('Promoted gallery image to item cover.');
+    } catch (err) {
+      setImageManagerError(
+        err instanceof Error ? err.message : 'Failed to update cover image.'
+      );
+    } finally {
+      setImageUploadBusy(false);
+    }
+  }
+
+  async function handleRemoveGalleryImage(imageUrl: string) {
+    if (!adminToken || !selectedGameId) return;
+    setImageManagerError(null);
+    setErrorMsg(null);
+    setFeedback(null);
+    setRemovingImageKey(imageUrl);
+    try {
+      const res = await api.deleteItemImage(adminToken, selectedGameId, 'screenshot', imageUrl);
+      applyUpdatedGameImages(res.game);
+      setFeedback('Removed image from item gallery.');
+    } catch (err) {
+      setImageManagerError(
+        err instanceof Error ? err.message : 'Failed to remove gallery image.'
+      );
+    } finally {
+      setRemovingImageKey(null);
+    }
+  }
+
+  async function handleReorderGalleryImage(index: number, direction: -1 | 1) {
+    if (!adminToken || !selectedGameId) return;
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= editScreenshots.length) return;
+
+    const reordered = [...editScreenshots];
+    const [moved] = reordered.splice(index, 1);
+    reordered.splice(targetIndex, 0, moved);
+
+    setImageManagerError(null);
+    setImageUploadBusy(true);
+    try {
+      const res = await api.updateGame(adminToken, selectedGameId, {
+        screenshots: reordered,
+      });
+      applyUpdatedGameImages(res.game);
+      setFeedback('Updated gallery image order.');
+    } catch (err) {
+      setImageManagerError(
+        err instanceof Error ? err.message : 'Failed to reorder gallery images.'
+      );
+    } finally {
+      setImageUploadBusy(false);
+    }
+  }
+
+  async function handleSaveCreativeImage(
+    file: File,
+    role: 'cover' | 'screenshot',
+    replaceUrl?: string | null
+  ) {
+    if (!adminToken || !selectedGameId) {
+      throw new Error('Admin session required.');
+    }
+    setImageManagerError(null);
+    setErrorMsg(null);
+    setFeedback(null);
+
+    const oldIndex = replaceUrl ? editScreenshots.indexOf(replaceUrl) : -1;
+    const uploadRes = await api.uploadItemImage(adminToken, selectedGameId, file, role);
+    let latestGame = uploadRes.game;
+
+    if (role === 'screenshot' && replaceUrl && replaceUrl !== uploadRes.imageUrl) {
+      try {
+        const delRes = await api.deleteItemImage(
+          adminToken,
+          selectedGameId,
+          'screenshot',
+          replaceUrl
+        );
+        latestGame = delRes.game;
+
+        if (oldIndex >= 0 && Array.isArray(latestGame.screenshots)) {
+          const withoutNew = latestGame.screenshots.filter((s) => s !== uploadRes.imageUrl);
+          const boundedIndex = Math.min(oldIndex, withoutNew.length);
+          withoutNew.splice(boundedIndex, 0, uploadRes.imageUrl);
+          const orderRes = await api.updateGame(adminToken, selectedGameId, {
+            screenshots: withoutNew,
+          });
+          latestGame = orderRes.game;
+        }
+      } catch {
+        // Keep newly uploaded creative even if cleanup/reordering fails
+      }
+    }
+
+    applyUpdatedGameImages(latestGame);
+    setFeedback(
+      role === 'cover'
+        ? 'Saved edited Product Ad Creative as the item cover image.'
+        : replaceUrl
+          ? 'Saved edited Product Ad Creative in gallery.'
+          : 'Added new Product Ad Creative to gallery.'
+    );
+  }
+
   async function handleSaveGame(e: FormEvent) {
     e.preventDefault();
     if (!adminToken || !selectedGameId) return;
     setErrorMsg(null);
     setFeedback(null);
     try {
-      const screenshots = editScreenshotsText
-        .split('\n')
-        .map((s) => s.trim())
-        .filter(Boolean);
-
       const payload: Record<string, unknown> = {
         storeChannel: editStoreChannel,
         title: editTitle,
@@ -489,7 +802,7 @@ export function AdminDashboardView({
         fullDescription: editFullDesc,
         coverImage: editCoverImage,
         videoUrl: editVideoUrl,
-        screenshots,
+        screenshots: editScreenshots,
       };
 
       if (updateNoteVersion.trim() && updateNoteSummary.trim()) {
@@ -1592,7 +1905,7 @@ export function AdminDashboardView({
                 type="text"
                 value={newCover}
                 onChange={(e) => setNewCover(e.target.value)}
-                placeholder="Optional Cover Image URL (leave blank for SAMCORP SVG art)"
+                placeholder="Optional Cover Image URL (or upload cover & gallery images after creating)"
                 className="sm:col-span-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100"
               />
               <textarea
@@ -1777,19 +2090,6 @@ export function AdminDashboardView({
                   </div>
 
                   <div>
-                    <label className="mb-1 block text-xs text-zinc-400">
-                      Cover Image URL (leave blank for SAMCORP SVG art)
-                    </label>
-                    <input
-                      type="text"
-                      value={editCoverImage}
-                      onChange={(e) => setEditCoverImage(e.target.value)}
-                      placeholder="https://... or /assets/..."
-                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
-                    />
-                  </div>
-
-                  <div>
                     <label className="mb-1 block text-xs text-zinc-400">Short Summary</label>
                     <textarea
                       rows={2}
@@ -1809,30 +2109,301 @@ export function AdminDashboardView({
                     />
                   </div>
 
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-xs text-zinc-400">
-                        Screenshots (one URL per line)
-                      </label>
-                      <textarea
-                        rows={3}
-                        value={editScreenshotsText}
-                        onChange={(e) => setEditScreenshotsText(e.target.value)}
-                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100"
-                      />
+                  {/* Visual Item Images Manager (Cover + Gallery Screenshots) */}
+                  <div className="space-y-5 rounded-xl border border-zinc-800/90 bg-zinc-950/60 p-4 sm:p-5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-3">
+                      <div>
+                        <h4 className="font-display text-sm font-semibold text-zinc-100">
+                          Item Images &amp; Product Ad Creatives
+                        </h4>
+                        <p className="mt-0.5 text-xs text-zinc-400">
+                          Upload, edit, reorder, or remove cover art, gallery screenshots, and
+                          promotional Product Ad Creatives (PNG, JPEG, WebP, or AVIF up to 10 MB).
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 font-mono text-[11px] text-zinc-300 tabular-nums">
+                          {editScreenshots.length} gallery{' '}
+                          {editScreenshots.length === 1 ? 'image' : 'images'}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={imageUploadBusy}
+                          onClick={() =>
+                            setCreativeEditorState({
+                              open: true,
+                              initialImageSrc: editCoverImage || null,
+                              initialRole: 'screenshot',
+                              sourceGalleryUrl: null,
+                            })
+                          }
+                          className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-zinc-100 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-white disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <SlidersHorizontal className="h-3.5 w-3.5" />
+                          Create Ad Creative
+                        </button>
+                      </div>
                     </div>
-                    <div>
-                      <label className="mb-1 block text-xs text-zinc-400">
-                        Trailer / Preview Video URL (https://...)
-                      </label>
-                      <input
-                        type="url"
-                        value={editVideoUrl}
-                        onChange={(e) => setEditVideoUrl(e.target.value)}
-                        placeholder="https://..."
-                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
-                      />
+
+                    {imageManagerError && (
+                      <div className="flex items-start justify-between gap-3 rounded-lg border border-red-900/70 bg-red-950/40 px-3.5 py-2.5 text-xs text-red-200">
+                        <span>{imageManagerError}</span>
+                        <button
+                          type="button"
+                          onClick={() => setImageManagerError(null)}
+                          className="shrink-0 text-red-300 hover:text-white"
+                          aria-label="Dismiss image error"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Cover / Hero Image */}
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 sm:items-center">
+                      <div className="sm:col-span-5">
+                        <div className="aspect-video overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
+                          <GameCover
+                            src={editCoverImage || `svg:${editTitle || selectedGame.title}`}
+                            alt={`${editTitle || selectedGame.title} cover preview`}
+                            title={editTitle || selectedGame.title}
+                            gameId={selectedGame.id}
+                            className="h-full w-full object-cover"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="space-y-3 sm:col-span-7">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-zinc-200">
+                            Cover / Hero Image
+                          </span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={imageUploadBusy}
+                              onClick={() =>
+                                setCreativeEditorState({
+                                  open: true,
+                                  initialImageSrc: editCoverImage || selectedGame.coverImage || null,
+                                  initialRole: 'cover',
+                                  sourceGalleryUrl: null,
+                                })
+                              }
+                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                              Edit / Ad Creative
+                            </button>
+
+                            <label
+                              className={`inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg bg-zinc-100 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-white ${
+                                imageUploadBusy ? 'pointer-events-none opacity-50' : ''
+                              }`}
+                            >
+                              <Upload className="h-3.5 w-3.5" />
+                              {imageUploadBusy ? 'Uploading...' : 'Upload Cover'}
+                              <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp,image/avif"
+                                disabled={imageUploadBusy}
+                                onChange={handleUploadCoverFile}
+                                className="sr-only"
+                              />
+                            </label>
+
+                            {editCoverImage.trim() !== '' && (
+                              <button
+                                type="button"
+                                disabled={imageUploadBusy || removingImageKey === 'cover'}
+                                onClick={handleRemoveCoverImage}
+                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-red-900/70 bg-red-950/30 px-3 py-1.5 text-xs font-medium text-red-200 transition-colors hover:bg-red-950/60 disabled:opacity-50"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                {removingImageKey === 'cover' ? 'Removing...' : 'Remove Cover'}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="mb-1 block text-[11px] text-zinc-400">
+                            Cover Image URL (leave blank for default SAMCORP SVG art)
+                          </label>
+                          <input
+                            type="text"
+                            value={editCoverImage}
+                            onChange={(e) => setEditCoverImage(e.target.value)}
+                            placeholder="https://... or /assets/... or /api/media/..."
+                            className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100"
+                          />
+                        </div>
+                      </div>
                     </div>
+
+                    {/* Gallery / Screenshots Grid */}
+                    <div className="space-y-3 border-t border-zinc-800/80 pt-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-zinc-200">
+                          Gallery &amp; Product Ad Creatives
+                        </span>
+                        <label
+                          className={`inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-zinc-800 ${
+                            imageUploadBusy ? 'pointer-events-none opacity-50' : ''
+                          }`}
+                        >
+                          <ImagePlus className="h-3.5 w-3.5" />
+                          {imageUploadBusy ? 'Uploading...' : 'Add Images from Device'}
+                          <input
+                            type="file"
+                            multiple
+                            accept="image/png,image/jpeg,image/webp,image/avif"
+                            disabled={imageUploadBusy}
+                            onChange={handleUploadGalleryFiles}
+                            className="sr-only"
+                          />
+                        </label>
+                      </div>
+
+                      {editScreenshots.length === 0 ? (
+                        <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 px-4 py-6 text-center text-xs text-zinc-400">
+                          No gallery images added yet. Upload PNG, JPEG, WebP, or AVIF images, add
+                          an image URL below, or click Create Ad Creative above.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3">
+                          {editScreenshots.map((url, idx) => {
+                            const isCover = editCoverImage === url;
+                            const isRemoving = removingImageKey === url;
+                            return (
+                              <div
+                                key={`${url}-${idx}`}
+                                className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/70"
+                              >
+                                <div className="relative aspect-video overflow-hidden bg-zinc-950">
+                                  <GameCover
+                                    src={url}
+                                    alt={`${editTitle || selectedGame.title} gallery image ${idx + 1}`}
+                                    title={editTitle || selectedGame.title}
+                                    gameId={selectedGame.id}
+                                    className="h-full w-full object-cover"
+                                  />
+                                  {isCover && (
+                                    <span className="absolute left-2 top-2 rounded bg-zinc-950/85 px-2 py-0.5 text-[10px] font-semibold text-zinc-100 ring-1 ring-white/20">
+                                      Cover
+                                    </span>
+                                  )}
+                                  {editScreenshots.length > 1 && (
+                                    <div className="absolute right-2 top-2 flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={imageUploadBusy || idx === 0}
+                                        onClick={() => handleReorderGalleryImage(idx, -1)}
+                                        title="Move left"
+                                        aria-label={`Move image ${idx + 1} left`}
+                                        className="flex h-6 w-6 items-center justify-center rounded bg-zinc-950/85 text-zinc-200 ring-1 ring-white/15 hover:bg-zinc-900 disabled:opacity-35"
+                                      >
+                                        <ChevronLeft className="h-3.5 w-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={
+                                          imageUploadBusy || idx === editScreenshots.length - 1
+                                        }
+                                        onClick={() => handleReorderGalleryImage(idx, 1)}
+                                        title="Move right"
+                                        aria-label={`Move image ${idx + 1} right`}
+                                        className="flex h-6 w-6 items-center justify-center rounded bg-zinc-950/85 text-zinc-200 ring-1 ring-white/15 hover:bg-zinc-900 disabled:opacity-35"
+                                      >
+                                        <ChevronRight className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-2">
+                                  <button
+                                    type="button"
+                                    disabled={imageUploadBusy}
+                                    onClick={() =>
+                                      setCreativeEditorState({
+                                        open: true,
+                                        initialImageSrc: url,
+                                        initialRole: 'screenshot',
+                                        sourceGalleryUrl: url,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-zinc-100 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={imageUploadBusy || isCover}
+                                    onClick={() => handleSetGalleryAsCover(url)}
+                                    className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-white disabled:cursor-default disabled:opacity-50"
+                                  >
+                                    <Star className="h-3 w-3" />
+                                    {isCover ? 'Cover' : 'Set Cover'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={imageUploadBusy || isRemoving}
+                                    onClick={() => handleRemoveGalleryImage(url)}
+                                    className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-red-300 transition-colors hover:bg-red-950/50 hover:text-red-200 disabled:opacity-50"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                    {isRemoving ? '...' : 'Remove'}
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* Add Image by URL */}
+                      <div className="flex flex-col gap-2 pt-1 sm:flex-row">
+                        <div className="relative flex-1">
+                          <Link2 className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                          <input
+                            type="text"
+                            value={newGalleryImageUrl}
+                            onChange={(e) => setNewGalleryImageUrl(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleAddGalleryImageUrl();
+                              }
+                            }}
+                            placeholder="Add gallery image by URL (https://... or /assets/...)"
+                            className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-2 pl-9 pr-3 font-mono text-xs text-zinc-100 placeholder-zinc-600"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          disabled={imageUploadBusy || !newGalleryImageUrl.trim()}
+                          onClick={handleAddGalleryImageUrl}
+                          className="inline-flex min-h-[36px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-100 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          Add Image URL
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs text-zinc-400">
+                      Trailer / Preview Video URL (https://...)
+                    </label>
+                    <input
+                      type="url"
+                      value={editVideoUrl}
+                      onChange={(e) => setEditVideoUrl(e.target.value)}
+                      placeholder="https://..."
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
+                    />
                   </div>
 
                   {/* Publish Version Update Note */}
@@ -2902,6 +3473,19 @@ export function AdminDashboardView({
             ))
           )}
         </div>
+      )}
+
+      {selectedGame && creativeEditorState?.open && (
+        <ItemImageCreativeModal
+          open={creativeEditorState.open}
+          game={selectedGame}
+          initialImageSrc={creativeEditorState.initialImageSrc}
+          initialRole={creativeEditorState.initialRole}
+          sourceGalleryUrl={creativeEditorState.sourceGalleryUrl}
+          usdRate={paymentCapabilities?.paypalKesPerUsd || 129}
+          onClose={() => setCreativeEditorState(null)}
+          onSaveImageFile={handleSaveCreativeImage}
+        />
       )}
     </div>
   );

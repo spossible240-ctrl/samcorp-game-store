@@ -424,6 +424,27 @@ export async function deleteBuildFromR2(objectKey: string): Promise<void> {
   }
 }
 
+export async function getR2Object(
+  objectKey: string
+): Promise<{ body: Buffer; contentType: string } | null> {
+  const response = await signedR2Request({
+    method: 'GET',
+    objectKey,
+  });
+  if (response.status === 404) {
+    return null;
+  }
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    throw new Error(formatR2HttpError('read', response, errText));
+  }
+  const arr = await response.arrayBuffer();
+  return {
+    body: Buffer.from(arr),
+    contentType: response.headers.get('content-type') || 'application/octet-stream',
+  };
+}
+
 export function createR2PresignedDownloadUrl(
   objectKey: string,
   downloadFileName: string,

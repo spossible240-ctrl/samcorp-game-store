@@ -37,6 +37,7 @@ export interface StoreDatabase {
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
 export const PRIVATE_BUILDS_DIR = path.resolve(process.cwd(), 'private_storage', 'builds');
+export const PUBLIC_MEDIA_DIR = path.resolve(DATA_DIR, 'media');
 
 function ensureDirectories() {
   if (!fs.existsSync(DATA_DIR)) {
@@ -44,6 +45,9 @@ function ensureDirectories() {
   }
   if (!fs.existsSync(PRIVATE_BUILDS_DIR)) {
     fs.mkdirSync(PRIVATE_BUILDS_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(PUBLIC_MEDIA_DIR)) {
+    fs.mkdirSync(PUBLIC_MEDIA_DIR, { recursive: true });
   }
 }
 
@@ -142,6 +146,22 @@ export function resolvePrivateBuildPath(safeFileName: string): string | null {
   if (!baseName) return null;
   const resolved = path.resolve(PRIVATE_BUILDS_DIR, baseName);
   if (!resolved.startsWith(PRIVATE_BUILDS_DIR + path.sep)) {
+    return null;
+  }
+  return resolved;
+}
+
+export function resolveMediaFilePath(gameId: string, fileName: string): string | null {
+  ensureDirectories();
+  if (!/^[a-zA-Z0-9._-]+$/.test(gameId) || !/^[a-zA-Z0-9._-]+$/.test(fileName)) {
+    return null;
+  }
+  const gameDir = path.resolve(PUBLIC_MEDIA_DIR, gameId);
+  if (!gameDir.startsWith(PUBLIC_MEDIA_DIR + path.sep)) {
+    return null;
+  }
+  const resolved = path.resolve(gameDir, fileName);
+  if (!resolved.startsWith(gameDir + path.sep)) {
     return null;
   }
   return resolved;

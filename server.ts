@@ -14,7 +14,7 @@ import {
   verifyPaystackSignature,
 } from './server/crypto.ts';
 import type { SessionClaims } from './server/crypto.ts';
-import { readDb, resolvePrivateBuildPath, writeDb } from './server/store.ts';
+import { readDb, resolveMediaFilePath, resolvePrivateBuildPath, writeDb } from './server/store.ts';
 import {
   abortR2MultipartUpload,
   checkR2BucketConnectivity,
@@ -23,6 +23,7 @@ import {
   deleteBuildFromR2,
   getLiveR2ConfigStatus,
   getR2ConfigStatus,
+  getR2Object,
   initiateR2MultipartUpload,
   runR2RoundTripTest,
   uploadBuildToR2,
@@ -64,10 +65,11 @@ interface AuthenticatedRequest extends Request {
 
 function isSafeMediaUrl(value: string): boolean {
   const trimmed = value.trim();
-  if (!trimmed) return false;
+  if (!trimmed || trimmed.includes('..')) return false;
   if (
     trimmed.startsWith('/src/assets/') ||
     trimmed.startsWith('/assets/') ||
+    trimmed.startsWith('/api/media/') ||
     trimmed.startsWith('svg:')
   ) {
     return true;
@@ -77,6 +79,98 @@ function isSafeMediaUrl(value: string): boolean {
     return parsed.protocol === 'https:' || parsed.protocol === 'http:';
   } catch {
     return false;
+  }
+}
+
+function detectSafeImageType(
+  bytes: Buffer | Uint8Array
+): { ext: 'png' | 'jpg' | 'webp' | 'avif'; contentType: string } | null {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return { ext: 'png', contentType: 'image/png' };
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { ext: 'jpg', contentType: 'image/jpeg' };
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return { ext: 'webp', contentType: 'image/webp' };
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70 &&
+    ((bytes[8] === 0x61 && bytes[9] === 0x76 && bytes[10] === 0x69 && bytes[11] === 0x66) ||
+      (bytes[8] === 0x61 && bytes[9] === 0x76 && bytes[10] === 0x69 && bytes[11] === 0x73))
+  ) {
+    return { ext: 'avif', contentType: 'image/avif' };
+  }
+  return null;
+}
+
+function getImageMimeFromFileName(fileName: string): string | null {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.avif')) return 'image/avif';
+  return null;
+}
+
+function parseManagedMediaUrl(
+  url: string
+): { gameId: string; fileName: string; objectKey: string; contentType: string } | null {
+  if (!url || url.includes('..')) return null;
+  const match = url.match(/^\/api\/media\/([a-zA-Z0-9._-]+)\/([a-zA-Z0-9._-]+)$/);
+  if (!match) return null;
+  const [, gameId, fileName] = match;
+  const contentType = getImageMimeFromFileName(fileName);
+  if (!contentType) return null;
+  return {
+    gameId,
+    fileName,
+    objectKey: `media/${gameId}/${fileName}`,
+    contentType,
+  };
+}
+
+async function deleteManagedMediaObjectIfUnused(
+  dbGames: GameProduct[],
+  mediaUrl: string
+): Promise<void> {
+  const parsed = parseManagedMediaUrl(mediaUrl);
+  if (!parsed) return;
+  const stillReferenced = dbGames.some(
+    (g) => g.coverImage === mediaUrl || g.heroImage === mediaUrl || g.screenshots.includes(mediaUrl)
+  );
+  if (stillReferenced) return;
+
+  const localPath = resolveMediaFilePath(parsed.gameId, parsed.fileName);
+  if (localPath && fs.existsSync(localPath)) {
+    fs.unlinkSync(localPath);
+  }
+  if (getR2ConfigStatus().connected) {
+    await deleteBuildFromR2(parsed.objectKey).catch(() => {});
   }
 }
 
@@ -476,6 +570,43 @@ async function startServer() {
     res.json({
       games: db.games.map(sanitizeGameForPublic),
     });
+  });
+
+  // Public Uploaded Item Artwork & Screenshots (strictly scoped to media/* images)
+  app.get('/api/media/:gameId/:fileName', async (req, res) => {
+    const gameId = String(req.params.gameId || '');
+    const fileName = String(req.params.fileName || '');
+    const parsed = parseManagedMediaUrl(`/api/media/${gameId}/${fileName}`);
+    if (!parsed) {
+      res.status(404).json({ error: 'Media asset not found.' });
+      return;
+    }
+
+    const localPath = resolveMediaFilePath(parsed.gameId, parsed.fileName);
+    if (localPath && fs.existsSync(localPath)) {
+      res.setHeader('Content-Type', parsed.contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.sendFile(localPath);
+      return;
+    }
+
+    if (getR2ConfigStatus().connected) {
+      try {
+        const obj = await getR2Object(parsed.objectKey);
+        if (obj) {
+          res.setHeader('Content-Type', parsed.contentType);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          res.send(obj.body);
+          return;
+        }
+      } catch {
+        // Fall through to 404
+      }
+    }
+
+    res.status(404).json({ error: 'Media asset not found.' });
   });
 
   // Public Announcements
@@ -1994,6 +2125,119 @@ async function startServer() {
 
     writeDb(db);
     res.json({ game });
+  });
+
+  // Admin: Upload Item Image (Cover or Gallery Screenshot)
+  app.post(
+    '/api/admin/games/:id/images',
+    requireAdmin,
+    express.raw({ type: ['image/*', 'application/octet-stream'], limit: '11mb' }),
+    async (req, res) => {
+      const db = readDb();
+      const game = db.games.find((g) => g.id === req.params.id);
+      if (!game) {
+        res.status(404).json({ error: 'Catalog item not found.' });
+        return;
+      }
+
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: 'Select a non-empty PNG, JPEG, WebP, or AVIF image file.' });
+        return;
+      }
+      if (req.body.length > 10 * 1024 * 1024) {
+        res.status(413).json({ error: 'Item image exceeds the 10 MB upload limit.' });
+        return;
+      }
+
+      const detected = detectSafeImageType(req.body);
+      if (!detected) {
+        res
+          .status(400)
+          .json({ error: 'Unsupported image format. Only PNG, JPEG, WebP, and AVIF images are allowed.' });
+        return;
+      }
+
+      const safeGameId = game.id.replace(/[^a-zA-Z0-9._-]/g, '_') || 'item';
+      const roleHeader = decodeHeaderParam(req.headers['x-image-role']).toLowerCase();
+      const role: 'cover' | 'screenshot' = roleHeader === 'cover' ? 'cover' : 'screenshot';
+      const fileName = `${role}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${detected.ext}`;
+      const objectKey = `media/${safeGameId}/${fileName}`;
+
+      if (getR2ConfigStatus().connected) {
+        try {
+          await uploadBuildToR2(objectKey, req.body, detected.contentType);
+        } catch (err) {
+          res.status(502).json({
+            error: err instanceof Error ? err.message : 'Failed to store image in Cloudflare R2.',
+          });
+          return;
+        }
+      } else {
+        const localPath = resolveMediaFilePath(safeGameId, fileName);
+        if (!localPath) {
+          res.status(400).json({ error: 'Invalid media target path.' });
+          return;
+        }
+        fs.mkdirSync(path.dirname(localPath), { recursive: true });
+        fs.writeFileSync(localPath, req.body);
+      }
+
+      const imageUrl = `/api/media/${encodeURIComponent(safeGameId)}/${encodeURIComponent(fileName)}`;
+      const previousCover = game.coverImage;
+      if (role === 'cover') {
+        game.coverImage = imageUrl;
+        game.heroImage = imageUrl;
+        writeDb(db);
+        if (previousCover && previousCover !== imageUrl) {
+          await deleteManagedMediaObjectIfUnused(db.games, previousCover);
+        }
+      } else {
+        if (!game.screenshots.includes(imageUrl)) {
+          game.screenshots.push(imageUrl);
+        }
+        writeDb(db);
+      }
+
+      res.status(201).json({ imageUrl, role, game });
+    }
+  );
+
+  // Admin: Remove Item Image (Cover or Gallery Screenshot)
+  app.delete('/api/admin/games/:id/images', requireAdmin, async (req, res) => {
+    const db = readDb();
+    const game = db.games.find((g) => g.id === req.params.id);
+    if (!game) {
+      res.status(404).json({ error: 'Catalog item not found.' });
+      return;
+    }
+
+    const target = req.body?.target === 'cover' ? 'cover' : 'screenshot';
+    let removedUrl: string | null = null;
+
+    if (target === 'cover') {
+      removedUrl = game.coverImage;
+      game.coverImage = `svg:${game.title}`;
+      game.heroImage = game.coverImage;
+    } else {
+      const imageUrl = String(req.body?.imageUrl || '').trim();
+      if (!imageUrl) {
+        res.status(400).json({ error: 'imageUrl is required to remove a screenshot.' });
+        return;
+      }
+      const nextScreenshots = game.screenshots.filter((s) => s !== imageUrl);
+      if (nextScreenshots.length === game.screenshots.length) {
+        res.status(404).json({ error: 'Screenshot not found on this catalog item.' });
+        return;
+      }
+      game.screenshots = nextScreenshots;
+      removedUrl = imageUrl;
+    }
+
+    writeDb(db);
+    if (removedUrl) {
+      await deleteManagedMediaObjectIfUnused(db.games, removedUrl);
+    }
+    res.json({ game, removedUrl });
   });
 
   // Admin: Delete Game

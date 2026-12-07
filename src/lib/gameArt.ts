@@ -40,8 +40,7 @@ export function resolveGameArtworkSrc(src: string, gameId?: string): string {
 }
 
 /**
- * Enriches product gallery thumbnails for flagship titles when high-resolution key art
- * exists in the bundled asset catalog without duplicating existing screenshots.
+ * Resolves and deduplicates an item's gallery screenshots without injecting removed images.
  */
 export function getEnrichedGalleryImages(
   gameId: string,
@@ -49,24 +48,18 @@ export function getEnrichedGalleryImages(
   coverImage: string,
   screenshots: string[]
 ): string[] {
-  const raw = [...screenshots];
-  if (gameId === 'apex-horizon') {
-    for (const art of [apexHeroImg, apexCircuitImg, apexCockpitImg]) {
-      if (!raw.includes(art)) {
-        raw.push(art);
-      }
-    }
-  }
   const deduped: string[] = [];
-  for (const item of raw) {
+  for (const item of screenshots) {
     const resolved = resolveGameArtworkSrc(item, gameId);
-    if (resolved && !deduped.includes(resolved)) {
+    if (resolved && !resolved.startsWith('svg:') && !deduped.includes(resolved)) {
       deduped.push(resolved);
     }
   }
   if (deduped.length === 0) {
     const fallback = resolveGameArtworkSrc(heroImage || coverImage, gameId);
-    if (fallback) deduped.push(fallback);
+    if (fallback && !fallback.startsWith('svg:')) {
+      deduped.push(fallback);
+    }
   }
   return deduped;
 }

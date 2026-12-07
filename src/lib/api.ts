@@ -503,6 +503,40 @@ export const api = {
       adminToken
     ),
 
+  uploadItemImage: (
+    adminToken: string,
+    gameId: string,
+    file: File,
+    role: 'cover' | 'screenshot'
+  ) =>
+    apiRequest<{ imageUrl: string; role: 'cover' | 'screenshot'; game: GameProduct }>(
+      `/api/admin/games/${encodeURIComponent(gameId)}/images`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': file.type && file.type.startsWith('image/') ? file.type : 'application/octet-stream',
+          'x-image-role': role,
+        },
+        body: file,
+      },
+      adminToken
+    ),
+
+  deleteItemImage: (
+    adminToken: string,
+    gameId: string,
+    target: 'cover' | 'screenshot',
+    imageUrl?: string
+  ) =>
+    apiRequest<{ game: GameProduct; removedUrl: string | null }>(
+      `/api/admin/games/${encodeURIComponent(gameId)}/images`,
+      {
+        method: 'DELETE',
+        body: JSON.stringify({ target, imageUrl }),
+      },
+      adminToken
+    ),
+
   verifyR2Connection: (adminToken: string) =>
     apiRequest<R2VerifyResult>('/api/admin/r2/verify', {}, adminToken),
 

@@ -373,8 +373,13 @@ function extractBearerToken(request: Request): string | null {
 
 function isSafeMediaUrl(value: string): boolean {
   const trimmed = value.trim();
-  if (!trimmed) return false;
-  if (trimmed.startsWith('/src/assets/') || trimmed.startsWith('/assets/') || trimmed.startsWith('svg:')) {
+  if (!trimmed || trimmed.includes('..')) return false;
+  if (
+    trimmed.startsWith('/src/assets/') ||
+    trimmed.startsWith('/assets/') ||
+    trimmed.startsWith('/api/media/') ||
+    trimmed.startsWith('svg:')
+  ) {
     return true;
   }
   try {
@@ -382,6 +387,101 @@ function isSafeMediaUrl(value: string): boolean {
     return parsed.protocol === 'https:' || parsed.protocol === 'http:';
   } catch {
     return false;
+  }
+}
+
+function detectSafeImageType(
+  bytes: Uint8Array
+): { ext: 'png' | 'jpg' | 'webp' | 'avif'; contentType: string } | null {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return { ext: 'png', contentType: 'image/png' };
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { ext: 'jpg', contentType: 'image/jpeg' };
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return { ext: 'webp', contentType: 'image/webp' };
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70 &&
+    ((bytes[8] === 0x61 && bytes[9] === 0x76 && bytes[10] === 0x69 && bytes[11] === 0x66) ||
+      (bytes[8] === 0x61 && bytes[9] === 0x76 && bytes[10] === 0x69 && bytes[11] === 0x73))
+  ) {
+    return { ext: 'avif', contentType: 'image/avif' };
+  }
+  return null;
+}
+
+function getImageMimeFromFileName(fileName: string): string | null {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.avif')) return 'image/avif';
+  return null;
+}
+
+function parseManagedMediaUrl(
+  url: string
+): { gameId: string; fileName: string; objectKey: string; contentType: string } | null {
+  if (!url || url.includes('..')) return null;
+  const match = url.match(/^\/api\/media\/([a-zA-Z0-9._-]+)\/([a-zA-Z0-9._-]+)$/);
+  if (!match) return null;
+  const [, gameId, fileName] = match;
+  const contentType = getImageMimeFromFileName(fileName);
+  if (!contentType) return null;
+  return {
+    gameId,
+    fileName,
+    objectKey: `media/${gameId}/${fileName}`,
+    contentType,
+  };
+}
+
+async function deleteManagedMediaObjectIfUnused(
+  env: WorkerEnv,
+  db: D1DatabaseBinding,
+  mediaUrl: string
+): Promise<void> {
+  const parsed = parseManagedMediaUrl(mediaUrl);
+  if (!parsed) return;
+  const allGames = await loadGamesFromD1(db);
+  const stillReferenced = allGames.some(
+    (g) => g.coverImage === mediaUrl || g.heroImage === mediaUrl || g.screenshots.includes(mediaUrl)
+  );
+  if (stillReferenced) return;
+
+  if (env.BUILDS_BUCKET) {
+    await env.BUILDS_BUCKET.delete(parsed.objectKey).catch(() => {});
+    return;
+  }
+  const s3 = getS3R2Credentials(env);
+  if (s3.creds) {
+    await s3Request({ creds: s3.creds, method: 'DELETE', key: parsed.objectKey }).catch(() => {});
   }
 }
 
@@ -1442,6 +1542,43 @@ export default {
         }
         const games = await loadGamesFromD1(env.DB);
         return Response.json({ games: games.map(sanitizeGameForPublic) });
+      }
+
+      // 2b. Public Uploaded Item Artwork & Screenshots (strictly scoped to media/* images)
+      const mediaMatch = pathname.match(/^\/api\/media\/([^/]+)\/([^/]+)$/);
+      if (mediaMatch && method === 'GET') {
+        const gameId = decodeURIComponent(mediaMatch[1]);
+        const fileName = decodeURIComponent(mediaMatch[2]);
+        const parsed = parseManagedMediaUrl(`/api/media/${gameId}/${fileName}`);
+        if (!parsed) return jsonError('Media asset not found.', 404);
+
+        if (env.BUILDS_BUCKET) {
+          const obj = await env.BUILDS_BUCKET.get(parsed.objectKey);
+          if (!obj) return jsonError('Media asset not found.', 404);
+          return new Response(obj.body, {
+            headers: {
+              'Content-Type': parsed.contentType,
+              'X-Content-Type-Options': 'nosniff',
+              'Cache-Control': 'public, max-age=31536000, immutable',
+            },
+          });
+        }
+
+        const s3 = getS3R2Credentials(env);
+        if (s3.creds) {
+          const objRes = await s3Request({ creds: s3.creds, method: 'GET', key: parsed.objectKey });
+          if (objRes.ok) {
+            return new Response(objRes.body, {
+              headers: {
+                'Content-Type': parsed.contentType,
+                'X-Content-Type-Options': 'nosniff',
+                'Cache-Control': 'public, max-age=31536000, immutable',
+              },
+            });
+          }
+        }
+
+        return jsonError('Media asset not found.', 404);
       }
 
       // 3. Public Announcements
@@ -3694,6 +3831,115 @@ export default {
 
         await upsertGameInD1(env.DB, game);
         return Response.json({ game });
+      }
+
+      // 19b. Admin: Upload or Remove Item Images (Cover or Gallery Screenshot)
+      const adminImagesMatch = pathname.match(/^\/api\/admin\/games\/([^/]+)\/images$/);
+      if (adminImagesMatch && (method === 'POST' || method === 'DELETE')) {
+        const admin = await authenticateAdmin(request, env);
+        if (!admin) return jsonError('Admin privileges required.', 403);
+        if (!env.DB) return requireD1Response();
+        await ensureD1Ready(env.DB);
+
+        const gameId = decodeURIComponent(adminImagesMatch[1]);
+        const game = await loadSingleGameFromD1(env.DB, gameId);
+        if (!game) return jsonError('Catalog item not found.', 404);
+
+        if (method === 'DELETE') {
+          const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+          const target = body.target === 'cover' ? 'cover' : 'screenshot';
+          let removedUrl: string | null = null;
+
+          if (target === 'cover') {
+            removedUrl = game.coverImage;
+            game.coverImage = `svg:${game.title}`;
+            game.heroImage = game.coverImage;
+          } else {
+            const imageUrl = String(body.imageUrl || '').trim();
+            if (!imageUrl) {
+              return jsonError('imageUrl is required to remove a screenshot.', 400);
+            }
+            const nextScreenshots = game.screenshots.filter((s) => s !== imageUrl);
+            if (nextScreenshots.length === game.screenshots.length) {
+              return jsonError('Screenshot not found on this catalog item.', 404);
+            }
+            game.screenshots = nextScreenshots;
+            removedUrl = imageUrl;
+          }
+
+          await upsertGameInD1(env.DB, game);
+          if (removedUrl) {
+            await deleteManagedMediaObjectIfUnused(env, env.DB, removedUrl);
+          }
+          return Response.json({ game, removedUrl });
+        }
+
+        const rawBytes = new Uint8Array(await request.arrayBuffer());
+        if (rawBytes.byteLength === 0) {
+          return jsonError('Select a non-empty PNG, JPEG, WebP, or AVIF image file.', 400);
+        }
+        if (rawBytes.byteLength > 10 * 1024 * 1024) {
+          return jsonError('Item image exceeds the 10 MB upload limit.', 413);
+        }
+
+        const detected = detectSafeImageType(rawBytes);
+        if (!detected) {
+          return jsonError(
+            'Unsupported image format. Only PNG, JPEG, WebP, and AVIF images are allowed.',
+            400
+          );
+        }
+
+        const safeGameId = game.id.replace(/[^a-zA-Z0-9._-]/g, '_') || 'item';
+        const roleHeader = decodeHeaderParam(request.headers.get('x-image-role')).toLowerCase();
+        const role: 'cover' | 'screenshot' = roleHeader === 'cover' ? 'cover' : 'screenshot';
+        const randBytes = new Uint8Array(4);
+        crypto.getRandomValues(randBytes);
+        const fileName = `${role}-${Date.now()}-${bytesToHex(randBytes)}.${detected.ext}`;
+        const objectKey = `media/${safeGameId}/${fileName}`;
+
+        if (env.BUILDS_BUCKET) {
+          await env.BUILDS_BUCKET.put(objectKey, rawBytes, {
+            httpMetadata: { contentType: detected.contentType },
+          });
+        } else {
+          const s3 = getS3R2Credentials(env);
+          if (!s3.creds) {
+            return jsonError(
+              'Cloudflare R2 storage is not configured for image uploads on this Worker.',
+              503
+            );
+          }
+          const putRes = await s3Request({
+            creds: s3.creds,
+            method: 'PUT',
+            key: objectKey,
+            headers: { 'Content-Type': detected.contentType },
+            payload: rawBytes,
+          });
+          if (!putRes.ok) {
+            const errText = await putRes.text().catch(() => '');
+            return jsonError(formatS3Error('R2 image upload', putRes.status, errText), 502);
+          }
+        }
+
+        const imageUrl = `/api/media/${encodeURIComponent(safeGameId)}/${encodeURIComponent(fileName)}`;
+        const previousCover = game.coverImage;
+        if (role === 'cover') {
+          game.coverImage = imageUrl;
+          game.heroImage = imageUrl;
+          await upsertGameInD1(env.DB, game);
+          if (previousCover && previousCover !== imageUrl) {
+            await deleteManagedMediaObjectIfUnused(env, env.DB, previousCover);
+          }
+        } else {
+          if (!game.screenshots.includes(imageUrl)) {
+            game.screenshots.push(imageUrl);
+          }
+          await upsertGameInD1(env.DB, game);
+        }
+
+        return Response.json({ imageUrl, role, game }, { status: 201 });
       }
 
       // 20. Admin R2 Verification & Self-Test
